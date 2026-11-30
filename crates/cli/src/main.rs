@@ -5,6 +5,7 @@ mod mcp;
 mod transfer;
 
 use clap::{Parser, Subcommand};
+use jaword_core::generate::NamePolicy;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -54,8 +55,11 @@ enum Cmd {
         title: String,
         #[arg(long, default_value = "password")]
         kind: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", conflicts_with = "gen_username")]
         username: String,
+        /// Make up a username for this account and print it
+        #[arg(long)]
+        gen_username: bool,
         #[arg(long, default_value = "")]
         url: String,
         #[arg(long, default_value = "")]
@@ -70,6 +74,11 @@ enum Cmd {
         stdin: bool,
         #[command(flatten)]
         policy: PolicyArgs,
+    },
+    /// Make up a username, e.g. `quietfalcon482`. Nothing is stored.
+    Username {
+        #[command(flatten)]
+        style: NameArgs,
     },
     /// Payment cards: the number and security code are typed at a hidden prompt
     Card {
@@ -228,6 +237,39 @@ enum CardCmd {
         #[arg(long, default_value = "")]
         notes: String,
     },
+}
+
+#[derive(clap::Args)]
+struct NameArgs {
+    /// Random letters and digits instead of words
+    #[arg(long)]
+    random: bool,
+    /// Length for --random (6 to 24)
+    #[arg(long, default_value_t = 10)]
+    length: usize,
+    /// How many words (2 or 3)
+    #[arg(long, default_value_t = 2)]
+    words: usize,
+    /// Between the words: nothing, ".", "_" or "-"
+    #[arg(long, default_value = "")]
+    sep: String,
+    /// Capitalize each word
+    #[arg(long)]
+    capitalize: bool,
+    /// Digits on the end (0 to 4)
+    #[arg(long, default_value_t = 3)]
+    digits: usize,
+}
+
+impl NameArgs {
+    fn make(&self) -> String {
+        let policy = if self.random {
+            NamePolicy::Random { length: self.length }
+        } else {
+            NamePolicy::Words { words: self.words, separator: self.sep.clone(), capitalize: self.capitalize, digits: self.digits }
+        };
+        jaword_core::generate::username(&policy).unwrap_or_else(|e| die(&e.to_string()))
+    }
 }
 
 #[derive(clap::Args)]
@@ -814,7 +856,13 @@ fn main() {
                 }
             }
         }
-        Cmd::New { path, title, kind, username, url, notes, tags, prompt, stdin, policy } => {
+        Cmd::Username { style } => println!("{}", style.make()),
+        Cmd::New { path, title, kind, username, gen_username, url, notes, tags, prompt, stdin, policy } => {
+            let username = if gen_username {
+                jaword_core::generate::username(&NamePolicy::default()).unwrap_or_else(|e| die(&e.to_string()))
+            } else {
+                username
+            };
             let mut body = json!({"path": path, "kind": kind, "meta": {"title": title, "username": username, "url": url, "notes": notes, "tags": tags}});
             if let Some(p) = policy.to_json() {
                 body["policy"] = p;
@@ -831,6 +879,9 @@ fn main() {
             }
             let v = check(c.post("/v1/secrets/create", &body));
             println!("created {} (v{}){}", s(&v["path"]), v["current_version"], if value.is_none() { ", value generated in vault" } else { "" });
+            if gen_username {
+                println!("username: {}", s(&v["meta"]["username"]));
+            }
         }
         Cmd::Card { cmd: CardCmd::New { path, title, holder, exp, zip, notes } } => {
             let (exp_month, exp_year) = exp.as_deref().map(parse_expiry).unwrap_or((0, 0));

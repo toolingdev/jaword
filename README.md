@@ -222,6 +222,16 @@ every vault that trusts its key. Protect that account, or sign releases
 yourself with a key that needs a human approval per signature and trust
 only that key in `/etc/jaword/release_signers`.
 
+## Usernames
+
+`jaword username` makes up a username such as `quietfalcon482`: two short
+words and three digits, so it is not your name and not reused from another
+site. `--sep .`, `--capitalize`, `--digits N` and `--random --length N`
+change the shape; `jaword new ... --gen-username` makes one for a new login.
+The web UI has the same button inside the Username field, and agents get
+`username_generate` over MCP. Usernames are not secret and nothing is stored
+until you save the login.
+
 ## Cards and gift cards
 
 Payment cards and gift cards are items like any other, with two differences.

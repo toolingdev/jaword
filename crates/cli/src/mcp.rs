@@ -38,6 +38,7 @@ fn tools() -> Value {
                 "kind": {"type": "string", "enum": ["password", "api_key", "ssh_key", "config", "note"]},
                 "title": {"type": "string", "description": "Friendly name, e.g. Proxmox root"},
                 "username": {"type": "string"},
+                "generate_username": {"type": "boolean", "description": "Make up a username (like quietfalcon482) instead of passing one. It comes back in meta.username; usernames are not secret."},
                 "url": {"type": "string"},
                 "notes": {"type": "string"},
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -90,6 +91,16 @@ fn tools() -> Value {
             "name": "secret_restore",
             "description": "Make an earlier version of a secret current again, for when a new password did not take on the real system. Recorded as a new version. The value is not returned. Version numbers come from secret_get.",
             "inputSchema": {"type": "object", "properties": {"path": path, "version": {"type": "integer"}}, "required": ["path", "version"]}
+        },
+        {
+            "name": "username_generate",
+            "description": "Make up a username that is not tied to the owner's name, for signing up somewhere new. Stores nothing; pass the result as `username` when creating the login. Default looks like quietfalcon482.",
+            "inputSchema": {"type": "object", "properties": {
+                "style": {"type": "string", "enum": ["words", "random"], "description": "words (default): two short words and digits. random: letters and digits."},
+                "separator": {"type": "string", "enum": ["", ".", "_", "-"], "description": "Between words, for sites that allow it. Default none."},
+                "digits": {"type": "integer", "minimum": 0, "maximum": 4, "description": "Digits on the end of a words username. Default 3."},
+                "length": {"type": "integer", "minimum": 6, "maximum": 24, "description": "Length of a random username. Default 10."}
+            }}
         },
         {
             "name": "person_list",
@@ -178,6 +189,21 @@ fn arg<'a>(args: &'a Value, k: &str) -> Result<&'a str, ApiError> {
     args[k].as_str().ok_or_else(|| ApiError { status: 400, message: format!("missing string argument `{k}`") })
 }
 
+fn make_username(args: &Value) -> Result<String, ApiError> {
+    use jaword_core::generate::{username, NamePolicy};
+    let policy = if args["style"] == "random" {
+        NamePolicy::Random { length: args["length"].as_u64().unwrap_or(10) as usize }
+    } else {
+        NamePolicy::Words {
+            words: 2,
+            separator: args["separator"].as_str().unwrap_or("").to_string(),
+            capitalize: false,
+            digits: args["digits"].as_u64().unwrap_or(3) as usize,
+        }
+    };
+    username(&policy).map_err(|e| ApiError { status: 400, message: e.to_string() })
+}
+
 fn call(c: &Client, name: &str, args: &Value) -> Result<Value, ApiError> {
     match name {
         "vault_status" => {
@@ -193,7 +219,10 @@ fn call(c: &Client, name: &str, args: &Value) -> Result<Value, ApiError> {
                 "kind": args["kind"].as_str().unwrap_or("password"),
                 "meta": {
                     "title": args["title"].as_str().unwrap_or(""),
-                    "username": args["username"].as_str().unwrap_or(""),
+                    "username": match args["generate_username"].as_bool() {
+                        Some(true) => make_username(&json!({}))?,
+                        _ => args["username"].as_str().unwrap_or("").to_string(),
+                    },
                     "url": args["url"].as_str().unwrap_or(""),
                     "notes": args["notes"].as_str().unwrap_or(""),
                     "tags": args.get("tags").cloned().unwrap_or(json!([])),
@@ -244,6 +273,7 @@ fn call(c: &Client, name: &str, args: &Value) -> Result<Value, ApiError> {
         )
         .map_err(|m| ApiError { status: 400, message: m }),
         "secret_restore" => c.post("/v1/secrets/restore", &json!({"path": arg(args, "path")?, "version": args["version"].as_i64().ok_or_else(|| ApiError { status: 400, message: "missing integer argument `version`".into() })?})),
+        "username_generate" => Ok(json!({"username": make_username(args)?})),
         "person_list" => {
             let all = c.list(args["prefix"].as_str().unwrap_or(""))?;
             let people: Vec<Value> = all

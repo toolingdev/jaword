@@ -209,6 +209,104 @@ pub fn generate(policy: &Policy) -> Result<Zeroizing<String>, GenError> {
     }
 }
 
+/// How to make up a username. Usernames are not secrets: the point is one
+/// that is not tied to your name or reused from another site.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NamePolicy {
+    /// Short dictionary words and a few digits, e.g. `quietfalcon482`.
+    Words {
+        #[serde(default = "d_name_words")]
+        words: usize,
+        /// Between words: "" (run together), ".", "_" or "-".
+        #[serde(default)]
+        separator: String,
+        #[serde(default)]
+        capitalize: bool,
+        #[serde(default = "d_name_digits")]
+        digits: usize,
+    },
+    /// Lowercase letters and digits with no look-alikes, starting with a letter.
+    Random {
+        #[serde(default = "d_name_len")]
+        length: usize,
+    },
+}
+
+fn d_name_words() -> usize {
+    2
+}
+fn d_name_digits() -> usize {
+    3
+}
+fn d_name_len() -> usize {
+    10
+}
+
+impl Default for NamePolicy {
+    fn default() -> Self {
+        NamePolicy::Words { words: 2, separator: String::new(), capitalize: false, digits: 3 }
+    }
+}
+
+pub const NAME_WORDS_MAX_LEN: usize = 7;
+const NAME_LETTERS: &str = "abcdefghijkmnpqrstuvwxyz";
+const NAME_REST: &str = "abcdefghijkmnpqrstuvwxyz23456789";
+
+/// Words short and plain enough for a username: no hyphens, at most seven letters.
+fn name_words() -> &'static [&'static str] {
+    static LIST: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| wordlist().iter().copied().filter(|w| w.len() <= NAME_WORDS_MAX_LEN && !w.contains('-')).collect())
+}
+
+pub fn username(policy: &NamePolicy) -> Result<String, GenError> {
+    match policy {
+        NamePolicy::Words { words, separator, capitalize, digits } => {
+            if !(2..=3).contains(words) {
+                return Err(GenError::Policy("words must be 2 or 3"));
+            }
+            if !matches!(separator.as_str(), "" | "." | "_" | "-") {
+                return Err(GenError::Policy("separator must be empty, dot, underscore or dash"));
+            }
+            if *digits > 4 {
+                return Err(GenError::Policy("digits must be 0..=4"));
+            }
+            let list = name_words();
+            let mut out = String::new();
+            for i in 0..*words {
+                if i > 0 {
+                    out.push_str(separator);
+                }
+                let w = list[uniform(list.len() as u32)? as usize];
+                let mut chars = w.chars();
+                match (chars.next(), *capitalize) {
+                    (Some(first), true) => {
+                        out.extend(first.to_uppercase());
+                        out.push_str(chars.as_str());
+                    }
+                    _ => out.push_str(w),
+                }
+            }
+            for _ in 0..*digits {
+                out.push(char::from_digit(uniform(10)?, 10).expect("0..10 is a digit"));
+            }
+            Ok(out)
+        }
+        NamePolicy::Random { length } => {
+            if !(6..=24).contains(length) {
+                return Err(GenError::Policy("length must be 6..=24"));
+            }
+            let pick = |set: &str| -> Result<char, CryptoError> { Ok(set.as_bytes()[uniform(set.len() as u32)? as usize] as char) };
+            let mut out = String::with_capacity(*length);
+            out.push(pick(NAME_LETTERS)?);
+            while out.len() < *length {
+                out.push(pick(NAME_REST)?);
+            }
+            Ok(out)
+        }
+    }
+}
+
 fn check_bytes(n: usize) -> Result<(), GenError> {
     if !(16..=512).contains(&n) {
         return Err(GenError::Policy("bytes must be 16..=512"));
@@ -321,6 +419,38 @@ mod tests {
         // Stored form, and defaults for anything left out.
         let j: Policy = serde_json::from_str(r#"{"type":"words"}"#).unwrap();
         assert_eq!(j, pol(5, "-", true, false));
+    }
+
+    #[test]
+    fn usernames() {
+        assert!(name_words().len() > 3000, "{}", name_words().len());
+        assert!(name_words().iter().all(|w| w.len() <= 7 && w.bytes().all(|b| b.is_ascii_lowercase())));
+        for _ in 0..200 {
+            let u = username(&NamePolicy::default()).unwrap();
+            assert!((9..=17).contains(&u.len()), "{u}");
+            assert!(u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()), "{u}");
+            assert!(u[u.len() - 3..].bytes().all(|b| b.is_ascii_digit()) && u.as_bytes()[0].is_ascii_lowercase(), "{u}");
+        }
+        let u = username(&NamePolicy::Words { words: 3, separator: ".".into(), capitalize: true, digits: 0 }).unwrap();
+        assert_eq!(u.split('.').count(), 3);
+        assert!(u.split('.').all(|w| w.as_bytes()[0].is_ascii_uppercase()), "{u}");
+        for _ in 0..200 {
+            let r = username(&NamePolicy::Random { length: 12 }).unwrap();
+            assert_eq!(r.len(), 12);
+            assert!(r.as_bytes()[0].is_ascii_lowercase() && !r.contains(['l', 'o', '0', '1']), "{r}");
+        }
+        assert_ne!(username(&NamePolicy::default()).unwrap(), username(&NamePolicy::default()).unwrap());
+        for bad in [
+            NamePolicy::Words { words: 1, separator: String::new(), capitalize: false, digits: 3 },
+            NamePolicy::Words { words: 2, separator: " ".into(), capitalize: false, digits: 3 },
+            NamePolicy::Words { words: 2, separator: String::new(), capitalize: false, digits: 5 },
+            NamePolicy::Random { length: 5 },
+            NamePolicy::Random { length: 25 },
+        ] {
+            assert!(username(&bad).is_err(), "{bad:?}");
+        }
+        let j: NamePolicy = serde_json::from_str(r#"{"type":"words"}"#).unwrap();
+        assert_eq!(j, NamePolicy::default());
     }
 
     #[test]

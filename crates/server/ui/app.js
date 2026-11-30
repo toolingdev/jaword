@@ -1027,6 +1027,14 @@ async function loadWords() {
   if (!WORDS) WORDS = (await (await fetch("/wordlist.txt", { credentials: "omit" })).text()).split("\n").filter(Boolean);
   return WORDS;
 }
+// A made-up username: two short words and three digits, like quietfalcon482.
+// Not a secret; the point is one that is not your name or reused elsewhere.
+let NAME_WORDS = null;
+async function makeUsername() {
+  if (!NAME_WORDS) NAME_WORDS = (await loadWords()).filter((w) => w.length <= 7 && !w.includes("-"));
+  const word = () => NAME_WORDS[randInt(NAME_WORDS.length)];
+  return word() + word() + Array.from({ length: 3 }, () => randInt(10)).join("");
+}
 const WORDS_MIN = 4, WORDS_MAX = 10;
 const SEPARATORS = [["-", "dashes"], ["", "run together"], [".", "dots"], [" ", "spaces"]];
 
@@ -1146,6 +1154,9 @@ function secretDialog(existing, done) {
     content: h("textarea", { class: "mono", spellcheck: "false", placeholder: "Paste the key or text to keep safe" }),
   };
   const gen = generator(existing && existing.meta.policy);
+  const nameBtn = iconButton("again", "Make up a username", async () => {
+    try { f.username.value = await makeUsername(); f.username.focus(); } catch (_) { toast("Could not make a username, type one instead", true); }
+  });
   const folder = folderPicker(state.folder || "");
   const err = h("div", { class: "error" });
   const where = h("span", { class: "hint" });
@@ -1197,7 +1208,7 @@ function secretDialog(existing, done) {
       h("div", { class: "title" }, h("h3", {}, existing ? "Edit item" : "New item"), !existing && where),
       f.title,
       genRow, contentRow,
-      h("div", { class: "two gap" }, f.username, f.url),
+      h("div", { class: "two gap" }, h("div", { class: "withbtn" }, f.username, nameBtn), f.url),
       !existing && h("div", { class: "two" }, h("div", {}, h("label", {}, "Folder"), folder.el), h("div", {}, h("label", {}, "Kind"), f.kind)),
       h("div", { class: "stack" }, f.tags, f.notes),
       err,
