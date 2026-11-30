@@ -85,7 +85,9 @@ jobs:
             --notes "Signed release $GITHUB_REF_NAME. The vault verifies the signature before installing."
 
   mac:
-    runs-on: macos-latest
+    # Intel runner, cross-compiling for Apple silicon: the hosted ARM pool
+    # has left this job unassigned until GitHub cancelled it.
+    runs-on: macos-15-intel
     env:
       TARGET: aarch64-apple-darwin
       SUFFIX: arm64-darwin
