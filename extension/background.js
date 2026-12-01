@@ -47,13 +47,25 @@ async function handle(pending) {
   return waiting;
 }
 
+// Browsers put an idle worker to sleep after about 30 seconds, and a waiting
+// network request does not count as activity. A small extension-API call
+// every 15 seconds does, so the listener stays up for as long as you are
+// signed in. (Measured: without this, a request after a quiet spell waited
+// for the 30-second alarm.)
+let pulse = null;
+const stayAwake = (on) => {
+  if (on && !pulse) pulse = setInterval(() => { try { chrome.runtime.getPlatformInfo(() => void chrome.runtime.lastError); } catch (_) { /* not available */ } }, 15000);
+  if (!on && pulse) { clearInterval(pulse); pulse = null; }
+};
+
 async function listen() {
   if (running) return;
   running = true;
+  stayAwake(true);
   try {
     while (await J.token()) {
       let pending;
-      try { pending = await J.api("GET", "/v1/fill/pending?wait=20"); }
+      try { pending = await J.api("GET", "/v1/fill/pending?wait=12"); }
       catch (e) {
         if (e.status === 401 || e.status === 403 || e.code === "setup") break;
         await sleep(5000);
@@ -67,6 +79,7 @@ async function listen() {
     }
   } finally {
     running = false;
+    stayAwake(false);
     if (!(await J.token())) chrome.action.setBadgeText({ text: "" });
   }
 }

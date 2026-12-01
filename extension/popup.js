@@ -172,6 +172,15 @@ function askCard(f) {
   const isCard = f.kind === "card" || f.kind === "gift_card";
   // A card rule needs a ceiling, so "always" is offered only when the agent stated an amount.
   const always = (!isCard || f.amount_cents) ? h("input", { type: "checkbox", id: "always-" + f.id }) : null;
+  if (f.auto) {
+    return h("div", { class: "ask" },
+      h("div", { class: "who" }, `${who} is allowed to fill ${f.title || f.path} on ${f.site}`),
+      h("p", {}, wrongSite ? `It is waiting for that page. This tab is ${host || "not a web page"}.` : "Filling it now."),
+      h("div", { class: "row" }, h("button", { class: "btn small", onclick: async () => {
+        try { await J.api("POST", "/v1/fill/resolve", { id: f.id, outcome: "declined", detail: "" }); say("ok", "Cancelled."); } catch (ex) { say("bad", ex.message); }
+        viewMain();
+      } }, "Cancel it")));
+  }
   return h("div", { class: "ask" + (wrongSite ? " stop" : "") },
     h("div", { class: "who" }, `${who} wants to fill ${f.title || f.path}${f.label ? " (" + f.label + ")" : ""}${amount}`),
     h("div", { class: "where" }, "on " + f.site),
@@ -223,9 +232,18 @@ async function saveLogin() {
 }
 
 let query = "";
+const autoDone = new Set();
 async function viewMain() {
   let pending = [];
   try { pending = await J.api("GET", "/v1/fill/pending"); } catch (_) { /* keep going without the queue */ }
+  // A request that needs no approval is filled, not asked about. (The
+  // background worker normally gets there first; this covers the times it
+  // could not reach the page until you clicked the icon.)
+  const ready = pending.find((f) => f.auto && !autoDone.has(f.id) && J.covers(f.site, host) && items.some((s) => s.path === f.path));
+  if (ready) {
+    autoDone.add(ready.id);
+    return doFill(items.find((s) => s.path === ready.path), ready);
+  }
   chrome.action.setBadgeText({ text: pending.length ? String(pending.length) : "" });
   const search = h("input", { type: "search", placeholder: "Search the vault", value: query, autofocus: !pending.length, "aria-label": "Search the vault" });
   const listEl = h("div", { class: "scroll" });
