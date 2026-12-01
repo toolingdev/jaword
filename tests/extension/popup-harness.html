@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>jaword extension: popup harness</title>
+<link rel="stylesheet" href="../../extension/popup.css">
+<style>body{outline:1px solid #1c2940}</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+// Runs the real popup scripts in an ordinary page, with a stand-in for the
+// browser's extension API and canned answers from the vault. It catches what
+// a syntax check cannot: scripts that fail to load, and screens that fail to
+// draw. Choose the starting state with ?state=setup|lock|main|ask|badlogin.
+// Wrapped so the harness's own names cannot clash with the popup's.
+(() => {
+const want = new URLSearchParams(location.search).get("state") || "main";
+const mem = { local: want === "setup" ? {} : { vault: "https://vault.example.net" }, session: ["main", "ask"].includes(want) ? { token: "jw_test", exp: Date.now() / 1000 + 3600 } : {} };
+const area = (name) => ({
+  get: async (keys) => { const out = {}; for (const k of [].concat(keys)) if (k in mem[name]) out[k] = mem[name][k]; return out; },
+  set: async (obj) => { Object.assign(mem[name], obj); },
+  remove: async (keys) => { for (const k of [].concat(keys)) delete mem[name][k]; },
+});
+window.harness = { calls: [], errors: [] };
+window.addEventListener("error", (e) => window.harness.errors.push(e.message));
+window.addEventListener("unhandledrejection", (e) => window.harness.errors.push(String(e.reason && e.reason.message || e.reason)));
+window.chrome = {
+  storage: { local: area("local"), session: area("session") },
+  permissions: { contains: async () => true, request: async () => true },
+  tabs: { query: async () => [{ id: 1, url: "https://www.example.com/login" }] },
+  scripting: { executeScript: async (o) => { window.harness.calls.push(o.files ? "inject" : "fill"); return [{ result: o.files ? null : { filled: ["username", "password"], fields: 2 } }]; } },
+  action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+  alarms: { create: () => {} },
+  runtime: { id: "harness" },
+};
+const items = [
+  { path: "web/example", kind: "password", balance_cents: null, meta: { title: "Example", username: "quietfalcon482", url: "https://example.com", notes: "", tags: [] } },
+  { path: "web/other", kind: "password", meta: { title: "Other site", username: "someone", url: "https://other.example.org", notes: "", tags: [] } },
+  { path: "cards/visa", kind: "card", meta: { title: "Everyday Visa", username: "", url: "", notes: "", tags: [], card: { brand: "Visa", last4: "1111", exp_month: 6, exp_year: 2031 } } },
+  { path: "cards/gift", kind: "gift_card", balance_cents: 8473, meta: { title: "Gift card", username: "", url: "", notes: "", tags: [], gift: { merchant: "Shop", last4: "6076" } } },
+  { path: "people/me", kind: "identity", meta: { title: "Me, home", username: "", url: "", notes: "", tags: [], person: { full_name: "Test Person", line1: "1 Example Street", city: "Springfield" } } },
+  { path: "keys/api", kind: "api_key", meta: { title: "Some API key", username: "", url: "", notes: "", tags: [] } },
+];
+window.fetch = async (url, opts) => {
+  const path = new URL(url).pathname;
+  window.harness.calls.push((opts.method || "GET") + " " + path);
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  if (path === "/v1/sys/login") return want === "badlogin" ? reply(403, { error: "forbidden", message: "host or origin not allowed" }) : reply(200, { token: "jw_test", expires_at: Date.now() / 1000 + 3600 });
+  if (path === "/v1/secrets") return reply(200, items);
+  if (path === "/v1/fill/pending") return reply(200, want === "ask" ? [{ id: "r1", path: "cards/visa", kind: "card", title: "Everyday Visa", label: "Visa ending 1111", by: "claude-mac:abc", site: "example.com", amount_cents: 4200, note: "Monthly bill", auto: false }, { id: "r2", path: "cards/gift", kind: "gift_card", title: "Gift card", label: "Shop ending 6076", by: "claude-mac:abc", site: "elsewhere.example.net", amount_cents: null, note: "", auto: false }] : []);
+  if (path === "/v1/secrets/reveal") return reply(200, { value: "test-value" });
+  return reply(200, { ok: true });
+};
+})();
+</script>
+<script>document.write('<script src="../../extension/shared.js?' + Date.now() + '"><\/script><script src="../../extension/popup.js?' + Date.now() + '"><\/script>');</script>
+</body>
+</html>

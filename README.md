@@ -342,8 +342,11 @@ in front of you. The amount is the agent's own statement: the vault cannot
 read the total on a page, so treat the rule as a convenience for agents you
 trust, not as a spending limit.
 
-The fill logic has its own tests: serve the repository over a local web
-server and open `tests/extension/test.html`.
+The extension has two test pages; serve the repository over a local web
+server and open them. `tests/extension/test.html` checks the fill logic on
+sample forms. `tests/extension/popup-harness.html` runs the real popup with a
+stand-in for the browser's extension API, which catches scripts that fail to
+load and screens that fail to draw.
 
 ## Not built yet
 

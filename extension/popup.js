@@ -16,7 +16,7 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 const show = (...kids) => app.replaceChildren(...kids.flat().filter(Boolean));
-const top = (right) => h("div", { class: "top" }, h("h1", {}, "jaword"), h("span", { class: "site" }, host || ""), right);
+const header = (right) => h("div", { class: "top" }, h("h1", {}, "jaword"), h("span", { class: "site" }, host || ""), right);
 const say = (kind, text) => { note = h("div", { class: "note " + kind, role: "status" }, text); };
 
 async function copy(text, done) {
@@ -29,7 +29,7 @@ const hasAccess = (origin) => chrome.permissions.contains({ origins: [originPatt
 function viewSetup(current) {
   const url = h("input", { type: "url", placeholder: "https://vault.example.net", value: current || "", required: true, autofocus: true, "aria-label": "Vault address" });
   const err = h("div", {});
-  show(top(),
+  show(header(),
     h("p", { class: "lead" }, "Where is your vault? Use the same address you open it at in the browser."),
     h("form", { onsubmit: (e) => {
       e.preventDefault();
@@ -44,7 +44,7 @@ function viewSetup(current) {
 }
 
 function viewPermit(vault) {
-  show(top(),
+  show(header(),
     h("p", { class: "lead" }, "Allow the extension to talk to your vault."),
     h("code", {}, vault),
     h("div", { class: "row" },
@@ -57,7 +57,7 @@ function viewLock(vault) {
   const pass = h("input", { type: "password", autocomplete: "off", placeholder: "Passphrase", required: true, autofocus: true, "aria-label": "Passphrase" });
   const err = h("div", {});
   const btn = h("button", { class: "btn primary", type: "submit" }, "Unlock");
-  show(top(),
+  show(header(),
     h("p", { class: "lead" }, "Enter your vault passphrase."),
     h("form", { onsubmit: async (e) => {
       e.preventDefault(); btn.disabled = true; err.replaceChildren();
@@ -99,7 +99,7 @@ async function doFill(item, request) {
     for (const o of await J.frameOrigins(tab.id)) if (!(await hasAccess(o))) frames.push(o);
     if (frames.length && J.FILLABLE[item.kind] === "card") {
       await chrome.storage.session.set({ resume: { path: item.path, tabId: tab.id, request: request ? request.id : null } });
-      return show(top(),
+      return show(header(),
         h("p", { class: "lead" }, "This page keeps its payment form inside a frame from:"),
         frames.map((o) => h("code", {}, o)),
         h("p", {}, "Allow jaword to fill there? Open the popup again afterwards and it carries on."),
@@ -178,7 +178,7 @@ async function saveLogin() {
   if (!found) { say("warn", "Type the username and password into the page first, then save."); return viewMain(); }
   const name = h("input", { type: "text", value: host, required: true, autofocus: true, "aria-label": "Name" });
   const err = h("div", {});
-  show(top(),
+  show(header(),
     h("p", { class: "lead" }, `Save this login${found.username ? " for " + found.username : ""}?`),
     h("form", { onsubmit: async (e) => {
       e.preventDefault();
@@ -220,7 +220,7 @@ async function viewMain() {
   };
   search.addEventListener("input", () => { query = search.value; draw(); });
   draw();
-  show(top(h("button", { class: "btn small quiet", title: "Sign out of the extension", onclick: async () => { try { await J.api("POST", "/v1/logout", {}); } catch (_) { /* already gone */ } await J.clearSession(); main(); } }, "Lock")),
+  show(header(h("button", { class: "btn small quiet", title: "Sign out of the extension", onclick: async () => { try { await J.api("POST", "/v1/logout", {}); } catch (_) { /* already gone */ } await J.clearSession(); main(); } }, "Lock")),
     pending.map(askCard),
     await ruleOffer(),
     search, listEl, note,
@@ -240,7 +240,7 @@ async function main() {
   try { items = await J.api("GET", "/v1/secrets"); }
   catch (ex) {
     if (ex.status === 401 || ex.status === 503) return viewLock(vault);
-    return show(top(), h("div", { class: "note bad" }, ex.message), h("div", { class: "row" }, h("button", { class: "btn", onclick: main }, "Try again"), h("button", { class: "btn quiet", onclick: () => viewSetup(vault) }, "Change vault")));
+    return show(header(), h("div", { class: "note bad" }, ex.message), h("div", { class: "row" }, h("button", { class: "btn", onclick: main }, "Try again"), h("button", { class: "btn quiet", onclick: () => viewSetup(vault) }, "Change vault")));
   }
   // Carry on with a fill that was waiting for access to a payment frame.
   const { resume } = await chrome.storage.session.get("resume");
