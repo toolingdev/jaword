@@ -120,6 +120,8 @@ kbd { font: 500 12.5px var(--mono); color: var(--mute); background: var(--lit); 
 
 .deck { display: grid; grid-template-columns: 172px minmax(0, 1fr) 352px; gap: 24px; align-items: start; }
 .deck > * { min-width: 0; }
+.deck.solo { grid-template-columns: 172px minmax(0, 1fr); }
+.deck.solo > :last-child { display: none; }
 .cap { font-size: 13px; color: var(--mute); margin: 4px 0 10px; }
 .tree { display: flex; flex-direction: column; gap: 2px; }
 .foldrow { display: flex; align-items: center; position: relative; }
@@ -341,6 +343,7 @@ dialog.palette { padding: 0; width: min(560px, calc(100% - 32px)); margin-top: 1
 
 @media (max-width: 1180px) {
   .deck { grid-template-columns: minmax(0, 1fr) 340px; }
+  .deck.solo { grid-template-columns: minmax(0, 1fr); }
   .deck > .folders { grid-column: 1 / -1; }
   .tree { flex-direction: row; flex-wrap: wrap; gap: 4px; }
   .foldrow { flex: 0 0 auto; }

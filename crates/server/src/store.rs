@@ -32,6 +32,17 @@ pub const MIN_PASSPHRASE: usize = 14;
 /// Name of the tokens minted by a passphrase sign-in, and how long they last.
 pub const SESSION_NAME: &str = "session";
 pub const SESSION_SECONDS: i64 = 12 * 3600;
+
+/// What a passphrase session may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionScope {
+    /// The web UI: everything the owner can do.
+    Owner,
+    /// The browser extension: find items, read their values to fill them
+    /// into pages, and save a new login from a page. It cannot edit details,
+    /// delete, rotate or administer anything.
+    Fill,
+}
 const KINDS: &[&str] = &["password", "api_key", "ssh_key", "config", "note", cards::CARD, cards::GIFT_CARD, people::IDENTITY];
 
 #[derive(Debug)]
@@ -128,6 +139,57 @@ pub struct Meta {
     /// Present on people and addresses only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<PersonInfo>,
+    /// Cards only, set by an admin: when an agent may have this card filled
+    /// into a page without the owner approving each time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_fill: Option<FillRule>,
+}
+
+/// "Agents may fill this card on `site` when the amount they state is at most
+/// `max_cents`." The amount is the agent's own claim: the vault cannot read
+/// the total on the page, so this is a convenience for trusted agents and
+/// small sums, not a spending control.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FillRule {
+    /// Host the rule applies to, e.g. `example.com` (subdomains included).
+    pub site: String,
+    pub max_cents: i64,
+}
+
+/// Lowercase host name: letters, digits, dots and dashes, at least one dot.
+pub fn valid_site(site: &str) -> bool {
+    (3..=253).contains(&site.len())
+        && site.contains('.')
+        && !site.starts_with(['.', '-'])
+        && !site.ends_with(['.', '-'])
+        && site.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+/// True when `host` is `site` or one of its subdomains.
+pub fn site_covers(site: &str, host: &str) -> bool {
+    host == site || host.strip_suffix(site).map(|rest| rest.ends_with('.')).unwrap_or(false)
+}
+
+/// Only an admin decides when agents may skip the approval prompt, and only
+/// for cards. Anyone else's edit keeps whatever rule is already there.
+fn settle_fill_rule(a: &Actor, kind: &str, meta: &mut Meta, old: Option<&Meta>) -> R<()> {
+    if !cards::is_card_kind(kind) {
+        meta.agent_fill = None;
+        return Ok(());
+    }
+    if a.role != Role::Admin {
+        meta.agent_fill = old.and_then(|m| m.agent_fill.clone());
+        return Ok(());
+    }
+    if let Some(rule) = &meta.agent_fill {
+        if !valid_site(&rule.site) {
+            return bad("the site for an agent rule must be a host name like example.com");
+        }
+        if !(1..=cards::MAX_CENTS).contains(&rule.max_cents) {
+            return bad("the amount for an agent rule is out of range");
+        }
+    }
+    Ok(())
 }
 
 /// Kinds whose value a person types in: never generated, never rotated.
@@ -239,7 +301,7 @@ impl Actor {
     pub fn label(&self) -> String {
         format!("{}:{}", self.name, self.token_id)
     }
-    fn can(&self, cap: Cap, path: &str) -> bool {
+    pub fn can(&self, cap: Cap, path: &str) -> bool {
         access::allowed(self.role, &self.rules, cap, path)
     }
     fn require(&self, cap: Cap, path: &str) -> R<()> {
@@ -608,7 +670,7 @@ impl Vault {
     ///
     /// Guessing is throttled exactly like unseal: one attempt at a time, a
     /// fixed delay on failure, and the memory-hard KDF on every try.
-    pub fn login(&self, credential: &str) -> R<(Zeroizing<String>, i64)> {
+    pub fn login(&self, credential: &str, scope: SessionScope) -> R<(Zeroizing<String>, i64)> {
         let rec = self.seal_record()?.ok_or(VErr::NotInitialized)?;
         let _th = match self.throttle.try_lock() {
             Ok(g) => g,
@@ -637,12 +699,16 @@ impl Vault {
         let db = self.db();
         // Sessions that have run out are of no use to anyone; do not let them pile up.
         db.execute("DELETE FROM tokens WHERE name=?1 AND expires_at IS NOT NULL AND expires_at < ?2", params![SESSION_NAME, now()])?;
+        let (role, rules, what) = match scope {
+            SessionScope::Owner => (Role::Admin, Vec::new(), ""),
+            SessionScope::Fill => (Role::Human, vec![Rule { path: "**".into(), caps: vec![Cap::List, Cap::Reveal, Cap::Create, Cap::Write] }], "browser extension"),
+        };
         db.execute(
-            "INSERT INTO tokens (id,name,mac,role,rules,created_at,expires_at) VALUES (?1,?2,?3,'admin','[]',?4,?5)",
-            params![id, SESSION_NAME, mac.to_vec(), now(), exp],
+            "INSERT INTO tokens (id,name,mac,role,rules,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, SESSION_NAME, mac.to_vec(), role_str(role), serde_json::to_string(&rules)?, now(), exp],
         )?;
         reseal_token_row(&db, k, &id)?;
-        audit_tx(&db, k, &format!("{SESSION_NAME}:{id}"), "sys.login", "", "ok", "")?;
+        audit_tx(&db, k, &format!("{SESSION_NAME}:{id}"), "sys.login", "", "ok", what)?;
         Ok((token, exp))
     }
 
@@ -781,6 +847,12 @@ impl Vault {
 
     fn log(&self, actor: &str, action: &str, path: &str, outcome: &str, detail: &str) -> R<()> {
         self.with_keys(|k| audit_tx(&self.db(), k, actor, action, path, outcome, detail))
+    }
+
+    /// Record something that happened outside the store (a fill request and
+    /// how it ended) in the same tamper-evident log.
+    pub fn note(&self, a: &Actor, action: &str, path: &str, outcome: &str, detail: &str) -> R<()> {
+        self.log(&a.label(), action, path, outcome, detail)
     }
 
     fn logged<T>(&self, a: &Actor, action: &str, path: &str, r: R<T>) -> R<T> {
@@ -1065,6 +1137,7 @@ impl Vault {
                 v => v,
             };
             settle_cards(kind, &mut meta, None, value.as_ref().map(|v| v.as_str()))?;
+            settle_fill_rule(a, kind, &mut meta, None)?;
             meta.validate()?;
             let value = match value {
                 Some(v) => v,
@@ -1178,6 +1251,7 @@ impl Vault {
                 }
                 if let Some(m) = meta.as_mut() {
                     settle_cards(&s.kind, m, Some(&old), value.as_ref().map(|v| v.as_str()))?;
+                    settle_fill_rule(a, &s.kind, m, Some(&old))?;
                     m.validate()?;
                 }
                 if let Some(m) = &meta {
@@ -2041,13 +2115,13 @@ mod tests {
     fn passphrase_sign_in() {
         let (v, root, out) = vault();
         // Unsealed: the passphrase alone yields a working admin session.
-        let (tok, exp) = v.login(PASS).unwrap();
+        let (tok, exp) = v.login(PASS, SessionScope::Owner).unwrap();
         assert!(exp > now() + SESSION_SECONDS - 5);
         let me = v.authenticate(&tok).unwrap();
         assert!(matches!(me.role, Role::Admin) && me.name == SESSION_NAME);
         v.create(&me, "infra/x", "password", Meta::default(), None, None).unwrap();
-        assert!(matches!(v.login("wrong passphrase!!"), Err(VErr::Unauthorized)));
-        assert!(matches!(v.login(""), Err(VErr::Unauthorized)));
+        assert!(matches!(v.login("wrong passphrase!!", SessionScope::Owner), Err(VErr::Unauthorized)));
+        assert!(matches!(v.login("", SessionScope::Owner), Err(VErr::Unauthorized)));
 
         // Sign out kills that session and nothing else.
         v.end_session(&me).unwrap();
@@ -2057,21 +2131,76 @@ mod tests {
 
         // Sealed: sign-in unseals too, with the passphrase or the recovery key.
         v.seal(&root).unwrap();
-        assert!(matches!(v.login("wrong passphrase!!"), Err(VErr::Unauthorized)));
+        assert!(matches!(v.login("wrong passphrase!!", SessionScope::Owner), Err(VErr::Unauthorized)));
         assert!(v.status().unwrap().sealed);
-        let (tok, _) = v.login(&out.recovery_key).unwrap();
+        let (tok, _) = v.login(&out.recovery_key, SessionScope::Owner).unwrap();
         assert!(!v.status().unwrap().sealed);
         assert!(v.authenticate(&tok).is_ok());
+
+        // The extension's session can find and read, and nothing else.
+        let (ft, _) = v.login(PASS, SessionScope::Fill).unwrap();
+        let ext = v.authenticate(&ft).unwrap();
+        assert!(matches!(ext.role, Role::Human));
+        assert!(v.list(&ext, "").unwrap().iter().any(|s| s.path == "infra/x"));
+        assert!(v.reveal(&ext, "infra/x", None).is_ok());
+        v.create(&ext, "infra/y", "password", Meta::default(), Some(Zeroizing::new("saved-from-a-page".into())), None).unwrap();
+        let mut edited = v.get(&ext, "infra/x").unwrap().secret.meta;
+        edited.title = "renamed".into();
+        assert!(matches!(v.update(&ext, "infra/x", Some(edited), None), Err(VErr::Forbidden)));
+        assert!(matches!(v.delete(&ext, "infra/x"), Err(VErr::Forbidden)));
+        assert!(matches!(v.generate(&ext, "infra/x", None), Err(VErr::Forbidden)));
+        assert!(matches!(v.seal(&ext), Err(VErr::Forbidden)));
+        assert!(matches!(v.list_tokens(&ext), Err(VErr::Forbidden)));
+        v.end_session(&ext).unwrap();
+        assert!(matches!(v.authenticate(&ft), Err(VErr::Unauthorized)));
 
         // The name is reserved, so nobody can mint a look-alike that never expires.
         assert!(matches!(v.create_token(&root, SESSION_NAME, Role::Admin, vec![], None), Err(VErr::BadRequest(_))));
 
         // A session that has run out stops working, and tampering with its expiry is caught.
-        let (tok, _) = v.login(PASS).unwrap();
+        let (tok, _) = v.login(PASS, SessionScope::Owner).unwrap();
         let (id, _) = parse_token(&tok).unwrap();
         v.db().execute("UPDATE tokens SET expires_at=?1 WHERE id=?2", params![now() + 999_999, id]).unwrap();
         assert!(matches!(v.authenticate(&tok), Err(VErr::Unauthorized)));
         v.audit_verify(&root).unwrap();
+    }
+
+    #[test]
+    fn agent_fill_rule_is_admin_only() {
+        let (v, root, _) = vault();
+        let val = |s: &str| Some(Zeroizing::new(s.to_string()));
+        let rule = || Some(FillRule { site: "example.com".into(), max_cents: 15_000 });
+        let card = Meta { title: "pay".into(), agent_fill: rule(), ..Default::default() };
+        let c = v.create(&root, "infra/pay", "card", card, val(r#"{"number":"4111111111111111"}"#), None).unwrap();
+        assert_eq!(c.meta.agent_fill, rule());
+
+        // An agent that may edit details cannot grant itself, widen or remove the rule.
+        let a = agent(&v, &root, vec![Cap::List, Cap::Create, Cap::Update, Cap::Write]);
+        let mut m = v.get(&a, "infra/pay").unwrap().secret.meta;
+        m.agent_fill = Some(FillRule { site: "evil.example".into(), max_cents: 99_999_999 });
+        m.title = "renamed".into();
+        let c = v.update(&a, "infra/pay", Some(m.clone()), None).unwrap();
+        assert_eq!((c.meta.title.as_str(), c.meta.agent_fill.clone()), ("renamed", rule()));
+        m.agent_fill = None;
+        assert_eq!(v.update(&a, "infra/pay", Some(m), None).unwrap().meta.agent_fill, rule());
+        let own = Meta { agent_fill: rule(), ..Default::default() };
+        let c = v.create(&a, "infra/mine", "card", own, val(r#"{"number":"4111111111111111"}"#), None).unwrap();
+        assert!(c.meta.agent_fill.is_none());
+
+        // The admin can change or clear it; nonsense is refused; other kinds never carry one.
+        let mut m = v.get(&root, "infra/pay").unwrap().secret.meta;
+        m.agent_fill = Some(FillRule { site: "https://example.com/pay".into(), max_cents: 100 });
+        assert!(matches!(v.update(&root, "infra/pay", Some(m.clone()), None), Err(VErr::BadRequest(_))));
+        m.agent_fill = Some(FillRule { site: "example.com".into(), max_cents: 0 });
+        assert!(matches!(v.update(&root, "infra/pay", Some(m.clone()), None), Err(VErr::BadRequest(_))));
+        m.agent_fill = None;
+        assert!(v.update(&root, "infra/pay", Some(m), None).unwrap().meta.agent_fill.is_none());
+        let pw = Meta { agent_fill: rule(), ..Default::default() };
+        assert!(v.create(&root, "infra/pw3", "password", pw, None, None).unwrap().meta.agent_fill.is_none());
+
+        assert!(site_covers("example.com", "example.com") && site_covers("example.com", "pay.example.com"));
+        assert!(!site_covers("example.com", "notexample.com") && !site_covers("example.com", "example.com.evil.net"));
+        assert!(valid_site("pay.example.com") && !valid_site("Example.com") && !valid_site("localhost") && !valid_site("a/b.com"));
     }
 
     #[test]

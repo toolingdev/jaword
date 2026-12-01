@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>jaword extension: fill tests</title>
+<style>body{font:14px/1.5 ui-monospace,Menlo,monospace;background:#080d18;color:#e2e9f4;padding:20px}.pass{color:#35d07f}.fail{color:#ff5252}#stage{position:absolute;left:0;top:0;opacity:.01}#stage input,#stage select{display:block;width:200px;height:20px}</style>
+</head>
+<body>
+<h1>jaword extension: fill tests</h1>
+<pre id="out">running</pre>
+<div id="stage"></div>
+<!-- A fresh copy every run: browsers cache local scripts. -->
+<script>document.write('<script src="../../extension/fill.js?' + Date.now() + '"><\/script>');</script>
+<script>
+// Each case builds a form the way real sites do, fills it, and checks what
+// ended up in which field. Open this file from a local web server.
+const stage = document.getElementById("stage"), lines = [];
+let failed = 0;
+function run(name, html, data, want, wantFilled) {
+  stage.innerHTML = html;
+  const got = window.__jaword.fill(data);
+  const problems = [];
+  for (const [sel, value] of Object.entries(want)) {
+    const el = stage.querySelector(sel);
+    const actual = el ? el.value : "(missing)";
+    if (actual !== value) problems.push(`${sel}: wanted "${value}", got "${actual}"`);
+  }
+  if (wantFilled !== undefined && got.filled.length !== wantFilled) problems.push(`filled ${got.filled.length} fields (${got.filled.join(", ")}), wanted ${wantFilled}`);
+  if (problems.length) failed++;
+  lines.push((problems.length ? "FAIL  " : "PASS  ") + name + (problems.length ? "\n        " + problems.join("\n        ") : ""));
+  stage.innerHTML = "";
+}
+const login = { kind: "login", username: "quietfalcon482", password: "S3cret-value!" };
+const card = { kind: "card", number: "4111111111111111", cvv: "737", pin: "", exp_month: 6, exp_year: 2031, holder: "Test Person", zip: "00000" };
+const gift = { kind: "card", number: "GIFT-1234-ABCD", cvv: "", pin: "4471", exp_month: 0, exp_year: 0, holder: "", zip: "" };
+const person = { kind: "person", full_name: "Test Q Person", email: "test@example.com", phone: "555-0100", birthday: "1990-04-23", company: "Example Corp", line1: "1 Example Street", line2: "Apt 2", city: "Springfield", region: "CA", postal: "00000", country: "United States" };
+
+run("login: plain form", `<form><input name="email" type="email"><input name="pw" type="password"></form>`, login, { "[name=email]": "quietfalcon482", "[name=pw]": "S3cret-value!" }, 2);
+run("login: search box before the form is left alone", `<input name="q" type="text" placeholder="Search"><form><input id="user_login" type="text"><input id="user_pass" type="password"></form>`, login, { "[name=q]": "", "#user_login": "quietfalcon482", "#user_pass": "S3cret-value!" }, 2);
+run("login: username-only first step", `<form><input type="text" autocomplete="username" id="u"></form>`, login, { "#u": "quietfalcon482" }, 1);
+run("login: hidden and disabled fields are skipped", `<form><input type="text" name="trap" style="display:none"><input type="text" name="user"><input type="password" name="old" disabled><input type="password" name="pass"></form>`, login, { "[name=trap]": "", "[name=user]": "quietfalcon482", "[name=old]": "", "[name=pass]": "S3cret-value!" }, 2);
+run("login: sign-up form's new-password box is not preferred", `<form><input type="text" name="user"><input type="password" autocomplete="new-password" name="np"><input type="password" autocomplete="current-password" name="cp"></form>`, login, { "[name=cp]": "S3cret-value!", "[name=np]": "" });
+run("login: nothing to fill on a page with no form", `<p>hello</p><input type="checkbox">`, login, {}, 0);
+
+run("card: autocomplete attributes", `<input autocomplete="cc-name" id="n"><input autocomplete="cc-number" id="c"><input autocomplete="cc-exp" id="e" placeholder="MM/YY"><input autocomplete="cc-csc" id="v"><input autocomplete="postal-code" id="z">`, card, { "#n": "Test Person", "#c": "4111111111111111", "#e": "06/31", "#v": "737", "#z": "00000" }, 5);
+run("card: names and labels, month and year dropdowns", `<label for="cn">Card number</label><input id="cn"><label for="em">Expiration month</label><select id="em"><option value="">Month</option><option value="01">01 - January</option><option value="06">06 - June</option></select><label for="ey">Expiration year</label><select id="ey"><option>2030</option><option>2031</option></select><label for="sc">Security code</label><input id="sc" maxlength="4">`, card, { "#cn": "4111111111111111", "#em": "06", "#ey": "2031", "#sc": "737" }, 4);
+run("card: month names and two-digit year boxes", `<input name="ccnum"><select name="exp_month"><option>May</option><option>June</option></select><input name="exp_year" maxlength="2" placeholder="YY"><input name="cvc">`, card, { "[name=ccnum]": "4111111111111111", "[name=exp_month]": "June", "[name=exp_year]": "31", "[name=cvc]": "737" }, 4);
+run("card: one date box asking for a four-digit year", `<input name="cardNumber"><input name="expiry" placeholder="MM/YYYY" maxlength="7"><input name="cvv">`, card, { "[name=cardNumber]": "4111111111111111", "[name=expiry]": "06/2031", "[name=cvv]": "737" }, 3);
+run("card: date box labelled MM/YY is not mistaken for a month box", `<label for="a">Card number</label><input id="a"><label for="b">Expiration date (MM/YY)</label><input id="b"><label for="c">CVV</label><input id="c">`, card, { "#a": "4111111111111111", "#b": "06/31", "#c": "737" }, 3);
+run("card: verification number is not given the card number", `<label for="v">Card verification number</label><input id="v"><label for="n">Card number</label><input id="n">`, card, { "#v": "737", "#n": "4111111111111111" }, 2);
+run("card: number never lands in a login box", `<form><input type="email" name="email"><input type="password" name="password"></form>`, card, { "[name=email]": "", "[name=password]": "" }, 0);
+run("gift card: number and PIN", `<label for="g">Gift card number</label><input id="g"><label for="p">PIN</label><input id="p"><input name="promo" placeholder="Promo code">`, gift, { "#g": "GIFT-1234-ABCD", "#p": "4471", "[name=promo]": "" }, 2);
+
+run("person: autocomplete attributes", `<input autocomplete="given-name" id="f"><input autocomplete="family-name" id="l"><input autocomplete="email" id="e"><input autocomplete="tel" id="t"><input autocomplete="address-line1" id="a1"><input autocomplete="address-line2" id="a2"><input autocomplete="address-level2" id="c"><input autocomplete="address-level1" id="s"><input autocomplete="postal-code" id="z"><input autocomplete="country-name" id="co">`, person, { "#f": "Test", "#l": "Person", "#e": "test@example.com", "#t": "555-0100", "#a1": "1 Example Street", "#a2": "Apt 2", "#c": "Springfield", "#s": "CA", "#z": "00000", "#co": "United States" }, 10);
+run("person: plain names, state dropdown, date of birth", `<input name="fullName"><input name="emailAddress"><input name="phoneNumber"><input name="address1"><input name="address2"><input name="city"><select name="state"><option value="">State</option><option value="NV">Nevada</option><option value="CA">California</option></select><input name="zipCode"><input name="dob" type="date"><input name="companyName">`, person, { "[name=fullName]": "Test Q Person", "[name=emailAddress]": "test@example.com", "[name=phoneNumber]": "555-0100", "[name=address1]": "1 Example Street", "[name=address2]": "Apt 2", "[name=city]": "Springfield", "[name=state]": "CA", "[name=zipCode]": "00000", "[name=dob]": "1990-04-23", "[name=companyName]": "Example Corp" }, 10);
+run("person: a login form is left alone", `<form><input name="username"><input type="password" name="password"></form>`, person, { "[name=username]": "", "[name=password]": "" }, 0);
+
+// Frameworks keep their own copy of a field: they must hear the change.
+stage.innerHTML = `<input name="email" type="email"><input name="pw" type="password">`;
+let heard = 0;
+stage.querySelector("[name=pw]").addEventListener("input", () => heard++);
+stage.querySelector("[name=pw]").addEventListener("change", () => heard++);
+window.__jaword.fill(login);
+lines.push((heard === 2 ? "PASS  " : (failed++, "FAIL  ")) + "fill fires input and change events (" + heard + ")");
+stage.innerHTML = `<form><input name="u" value="someone"><input type="password" name="p" value="typed-secret"></form>`;
+const read = window.__jaword.read();
+lines.push((read && read.username === "someone" && read.password === "typed-secret" ? "PASS  " : (failed++, "FAIL  ")) + "read() returns what is typed in a login form");
+stage.innerHTML = `<iframe src="https://pay.example.net/form"></iframe><iframe src="/local"></iframe>`;
+const fr = window.__jaword.frames();
+lines.push((fr.length === 1 && fr[0] === "https://pay.example.net" ? "PASS  " : (failed++, "FAIL  ")) + "frames() lists only frames from other sites (" + fr.join(",") + ")");
+stage.innerHTML = "";
+
+const out = document.getElementById("out");
+out.textContent = lines.join("\n") + `\n\n${lines.length} checks, ${lines.length - failed} passed, ${failed} failed`;
+out.className = failed ? "fail" : "pass";
+document.title = failed ? "FAIL" : "PASS";
+</script>
+</body>
+</html>

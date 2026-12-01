@@ -296,9 +296,58 @@ jaword person ls
 Over MCP: `person_list` returns everyone the token may see, `person_save`
 creates or updates details.
 
+## Browser extension
+
+`extension/` is a browser extension for Chrome, Edge and Brave (Firefox is
+included in the manifest but untested). It fills logins, cards, gift cards and
+people's details from the vault into the page you are on, and lets an agent
+ask for a fill that you approve.
+
+Install it for yourself: open `chrome://extensions` (or `brave://extensions`,
+`edge://extensions`), turn on Developer mode, choose Load unpacked and pick
+the `extension` folder. Then tell the vault to accept it and restart the vault:
+
+```
+JAWORD_ALLOWED_ORIGINS=chrome-extension://jklacokgmcjckekegoenbmdjllikafdh
+```
+
+That ID is fixed by the key in `extension/manifest.json`. Listing an origin
+grants nothing by itself: every call still needs a session or a token.
+
+How it behaves:
+
+- It runs on a page only after you click its icon. It has no standing access
+  to the sites you visit; it asks first if a payment form sits in a frame
+  from another company.
+- You unlock it with the vault passphrase. The session lives in memory, ends
+  when the browser closes or after 12 hours, and can find and fill items and
+  save a new login. It cannot edit, delete or administer anything.
+- A login saved for one site needs a second, deliberate click to be filled on
+  another.
+- Items with no form to fill (API keys, notes) get a copy button.
+
+### Agents asking for a fill
+
+An agent calls the MCP tool `fill_request` with the item, the site and, for a
+payment, the amount. The request shows up in the extension (the icon gets a
+badge); you approve or decline; the extension fills the page; the agent is
+told only how it ended. Requests last two minutes, the extension refuses when
+the open tab is not the site the agent named, and every request and outcome
+is in the audit log.
+
+An admin can give one card a standing rule, "agents may fill this on
+example.com up to $150 without asking". It applies only on that site, only
+once you have allowed the extension there, and only when that site is the tab
+in front of you. The amount is the agent's own statement: the vault cannot
+read the total on a page, so treat the rule as a convenience for agents you
+trust, not as a spending limit.
+
+The fill logic has its own tests: serve the repository over a local web
+server and open `tests/extension/test.html`.
+
 ## Not built yet
 
-Browser extension (including approved card fill for agents), mobile apps, passkey login, auto-unseal, built-in drivers
+Safari extension, a store listing for the browser extension, mobile apps, passkey login, auto-unseal, built-in drivers
 for specific APIs (Proxmox, Gitea, Cloudflare), Windows service packaging
 (the CLI already builds for Windows; the server's signal handling is
 Unix-only).

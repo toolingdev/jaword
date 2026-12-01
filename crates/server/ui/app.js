@@ -421,7 +421,9 @@ async function viewSecrets(main) {
   }
 
   async function renderDetail() {
-    if (!state.selected) return detailEl.replaceChildren(h("div", { class: "insp empty" }, "Select an item to see it."));
+    // No selection, no pane: the list gets the whole width back.
+    detailEl.parentElement.classList.toggle("solo", !state.selected);
+    if (!state.selected) return detailEl.replaceChildren();
     let d;
     try { d = await api("GET", "/v1/secrets/get?path=" + encodeURIComponent(state.selected)); }
     catch (e) { state.selected = null; return fail(e); }
@@ -436,8 +438,16 @@ async function viewSecrets(main) {
     render(); renderDetail();
   }
   vaultReload = reload;
+  // The detail pane is a temporary view: a click on empty space or Escape puts it away.
+  const deselect = () => { if (!state.selected) return; state.selected = null; renderTable(); renderDetail(); };
+  main.onclick = (e) => { if (!e.target.closest(".insp, tr, button, a, input, select, textarea, dialog, .tree")) deselect(); };
+  vaultDeselect = deselect;
   reload();
 }
+let vaultDeselect = null;
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && vaultDeselect && state.view === "secrets" && !document.querySelector("dialog[open]") && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) vaultDeselect();
+});
 
 // Digits in amber, symbols in blue: easier to read back and to compare.
 function paint(el, value) {
@@ -645,13 +655,15 @@ function cardPanel(d, reload) {
       !gift && info.holder && h("dt", {}, "Name"), !gift && info.holder && h("dd", {}, info.holder),
       !gift && info.zip && h("dt", {}, "ZIP"), !gift && info.zip && h("dd", { class: "mono" }, info.zip),
       m.notes && h("dt", {}, "Notes"), m.notes && h("dd", {}, m.notes),
+      m.agent_fill && h("dt", {}, "Agents"), m.agent_fill && h("dd", {}, `May fill on ${m.agent_fill.site} up to ${usd(m.agent_fill.max_cents)} without asking`),
       h("dt", {}, "Address"), h("dd", { class: "mono", title: "What agents and access rules use to refer to this item" }, d.path)),
     h("div", { class: "row" },
       gift && h("button", { class: "btn primary", onclick: () => ledgerDialog(d, -1, reload) }, "Record spending"),
       gift && h("button", { class: "btn", onclick: () => ledgerDialog(d, 1, reload) }, "Add money"),
       h("button", { class: "btn", onclick: () => cardDialog(d.kind, d, reload, { replace: true }) }, gift ? "Replace number" : "Replace card"),
       h("button", { class: "btn", onclick: () => cardDialog(d.kind, d, reload) }, "Edit"),
-      h("button", { class: "btn", onclick: () => moveDialog(d, reload) }, "Move")),
+      h("button", { class: "btn", onclick: () => moveDialog(d, reload) }, "Move"),
+      isAdmin() && h("button", { class: "btn", onclick: () => agentRuleDialog(d, reload) }, m.agent_fill ? "Agent rule" : "Let agents use it")),
     gift && h("div", { class: "cap sep" }, "Spending"),
     gift && h("ul", { class: "timeline ledger" },
       ledger.map((e) => h("li", { class: e.cents > 0 ? "add" : "spend" },
@@ -665,6 +677,41 @@ function cardPanel(d, reload) {
         h("button", { class: "link", onclick: () => reveal(v.version) }, "Show"),
         h("button", { class: "link", title: "Make this the current card again", onclick: () => confirm(`Go back to version ${v.version}? It becomes the current card again; nothing is lost.`) && act("/v1/secrets/restore", { path: d.path, version: v.version }, `Version ${v.version} is current again`) }, "Use again"))))),
     h("div", { class: "row end" }, h("button", { class: "link danger", onclick: () => confirm(`Delete ${itemName(d)}?`) && act("/v1/secrets/delete", { path: d.path }, "Deleted") }, "Delete")));
+}
+
+// The owner's standing rule for one card: where and up to how much an agent
+// may have it filled without a prompt each time. Only an admin can set it.
+function agentRuleDialog(d, done) {
+  const rule = d.meta.agent_fill || {};
+  const site = h("input", { type: "text", placeholder: "Site, like example.com", value: rule.site || "", autocomplete: "off", spellcheck: "false", required: true, autofocus: true, "aria-label": "Site" });
+  const max = h("input", { class: "mono", type: "text", inputmode: "decimal", placeholder: "Up to, like 150.00", value: rule.max_cents ? (rule.max_cents / 100).toFixed(2) : "", autocomplete: "off", required: true, "aria-label": "Largest amount" });
+  const err = h("div", { class: "error" });
+  const save = async (agent_fill) => {
+    const meta = Object.assign({}, d.meta);
+    if (agent_fill) meta.agent_fill = agent_fill; else delete meta.agent_fill;
+    try { await api("POST", "/v1/secrets/update", { path: d.path, meta }); dlg.close(); toast(agent_fill ? "Rule saved" : "Rule removed. Agents must ask every time"); done(); }
+    catch (ex) { if (ex.status === 401 || ex.code === "sealed") { dlg.close(); return fail(ex); } err.textContent = ex.message; }
+  };
+  const dlg = dialog(null,
+    h("form", { onsubmit: (e) => {
+      e.preventDefault(); err.textContent = "";
+      const host = site.value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/\/.*$/, "");
+      const cents = parseMoney(max.value);
+      if (!/^[a-z0-9.-]+\.[a-z0-9-]+$/.test(host)) { err.textContent = "Write the site like example.com."; return; }
+      if (!cents) { err.textContent = "Write the amount like 150.00."; return; }
+      save({ site: host, max_cents: cents });
+    } },
+      h("div", { class: "title" }, h("h3", {}, "Agents and " + itemName(d))),
+      h("p", { class: "hint" }, "Without a rule, every time an agent wants this card filled you approve it in the browser extension. A rule lets it happen without asking, on one site, up to an amount."),
+      h("div", { class: "two gap" }, site, max),
+      h("p", { class: "hint" }, "The amount is what the agent says it is paying. The vault cannot read the total on the page, so set this only for agents you trust and sums you can live with. Every fill is in the audit log."),
+      err,
+      h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, "Save rule"),
+        d.meta.agent_fill && h("button", { class: "btn", type: "button", onclick: () => save(null) }, "Remove rule"),
+        h("button", { class: "btn ghost", type: "button", onclick: () => dlg.close() }, "Cancel"),
+        h("span", { class: "hint" }, SAVE_HINT))));
+  quickSave(dlg);
+  dlg.showModal();
 }
 
 // One dialog, three jobs: add a card, edit its details, or put a new number

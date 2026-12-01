@@ -35,12 +35,23 @@ pub struct App {
     pub vault: Vault,
     pub updater: crate::update::Updater,
     pub allowed_hosts: Vec<String>,
+    /// Extra exact origins allowed to call the API: browser extensions.
+    pub allowed_origins: Vec<String>,
+    pub fills: crate::fills::Queue,
     fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
 impl App {
     pub fn new(vault: Vault, allowed_hosts: Vec<String>) -> App {
-        App { vault, updater: crate::update::Updater::from_env(), allowed_hosts, fails: Mutex::new(HashMap::new()) }
+        let raw = std::env::var("JAWORD_ALLOWED_ORIGINS").unwrap_or_default();
+        App {
+            vault,
+            updater: crate::update::Updater::from_env(),
+            allowed_hosts,
+            allowed_origins: parse_extension_origins(&raw),
+            fills: crate::fills::Queue::default(),
+            fails: Mutex::new(HashMap::new()),
+        }
     }
 
     fn blocked(&self, ip: IpAddr) -> bool {
@@ -56,6 +67,26 @@ impl App {
         }
         m.entry(ip).or_insert((0, Instant::now())).0 += 1;
     }
+}
+
+/// `JAWORD_ALLOWED_ORIGINS`: comma-separated browser-extension origins, e.g.
+/// `chrome-extension://abcdefghijklmnopabcdefghijklmnop`. Web origins are not
+/// accepted here: a web page is allowed only when it is the vault's own host.
+/// Allowing an origin grants no access by itself; every call still needs a token.
+pub fn parse_extension_origins(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .filter(|o| {
+            let id = o.strip_prefix("chrome-extension://").or_else(|| o.strip_prefix("moz-extension://"));
+            let ok = matches!(id, Some(id) if (8..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+            if !ok {
+                tracing::warn!("ignoring JAWORD_ALLOWED_ORIGINS entry that is not a browser-extension origin");
+            }
+            ok
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 type S = State<Arc<App>>;
@@ -159,6 +190,7 @@ async fn guard(State(app): S, req: Request, next: Next) -> Response {
         .unwrap_or(false);
     let origin_ok = match req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
         None => true,
+        Some(o) if app.allowed_origins.iter().any(|a| a == o) => true,
         Some(o) => {
             let hostpart = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")).unwrap_or("");
             app.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(hostpart))
@@ -210,6 +242,14 @@ struct UnsealReq {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LoginReq {
+    credential: Zeroizing<String>,
+    /// "fill" for the browser extension: a session that can only find and read.
+    #[serde(default)]
+    scope: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PassphraseReq {
     current: Zeroizing<String>,
     new: Zeroizing<String>,
@@ -218,6 +258,30 @@ struct PassphraseReq {
 struct ListQ {
     #[serde(default)]
     prefix: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FillReq {
+    path: String,
+    /// Host of the page the agent wants it filled on, e.g. `example.com`.
+    site: String,
+    #[serde(default)]
+    amount_cents: Option<i64>,
+    #[serde(default)]
+    note: String,
+}
+#[derive(Deserialize)]
+struct IdQ {
+    id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FillResolveReq {
+    id: String,
+    /// filled, declined or failed
+    outcome: String,
+    #[serde(default)]
+    detail: String,
 }
 #[derive(Deserialize)]
 struct PathQ {
@@ -413,13 +477,18 @@ async fn unseal(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Jso
 
 /// Passphrase sign-in for the owner: unseals if needed and returns a
 /// short-lived admin session token. Throttled like unseal.
-async fn login(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<UnsealReq>) -> Res {
+async fn login(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<LoginReq>) -> Res {
     let ip = client_ip(addr.ip(), &h);
     if app.blocked(ip) {
         return Err(VErr::RateLimited(60).into());
     }
+    let scope = match r.scope.as_deref() {
+        None | Some("owner") => crate::store::SessionScope::Owner,
+        Some("fill") => crate::store::SessionScope::Fill,
+        Some(_) => return Err(VErr::BadRequest("scope must be owner or fill".into()).into()),
+    };
     let a2 = app.clone();
-    match blocking(move || a2.vault.login(&r.credential)).await {
+    match blocking(move || a2.vault.login(&r.credential, scope)).await {
         Ok((token, expires_at)) => Ok(Json(json!({"token": token.as_str(), "expires_at": expires_at}))),
         Err(e) => {
             if matches!(e.0, VErr::Unauthorized) {
@@ -529,6 +598,107 @@ async fn reveal(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Jso
 async fn ledger(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<LedgerReq>) -> Res {
     let a = actor(&app, &h, addr.ip())?;
     ok(app.vault.ledger_add(&a, &r.path, r.cents, &r.note)?)
+}
+
+/// An agent asks for an item to be filled into a page. Seeing the item is
+/// enough to ask; the owner's approval in the extension is the gate.
+async fn fill_request(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<FillReq>) -> Res {
+    use crate::store::{now, site_covers, valid_site};
+    let a = actor(&app, &h, addr.ip())?;
+    let d = app.vault.get(&a, &r.path)?.secret;
+    let site = r.site.trim().to_ascii_lowercase();
+    if !valid_site(&site) {
+        return Err(VErr::BadRequest("site must be the page's host name, like example.com".into()).into());
+    }
+    if r.note.len() > 200 || r.note.chars().any(|c| c.is_control()) {
+        return Err(VErr::BadRequest("note must be one line of at most 200 characters".into()).into());
+    }
+    if matches!(r.amount_cents, Some(c) if !(1..=crate::cards::MAX_CENTS).contains(&c)) {
+        return Err(VErr::BadRequest("amount is out of range".into()).into());
+    }
+    let label = match d.kind.as_str() {
+        "card" => d.meta.card.as_ref().map(|c| format!("{} ending {}", c.brand, c.last4)).unwrap_or_default(),
+        "gift_card" => d.meta.gift.as_ref().map(|g| format!("{} ending {}", g.merchant, g.last4).trim().to_string()).unwrap_or_default(),
+        "identity" => d.meta.person.as_ref().map(|p| p.full_name.clone()).unwrap_or_default(),
+        "password" | "api_key" => d.meta.username.clone(),
+        _ => return Err(VErr::BadRequest("only logins, cards and people can be filled into a page".into()).into()),
+    };
+    // The owner's standing rule: this site, up to this amount, and never
+    // more than a gift card holds.
+    let auto = match (&d.meta.agent_fill, r.amount_cents) {
+        (Some(rule), Some(c)) => site_covers(&rule.site, &site) && c <= rule.max_cents && d.balance_cents.map(|b| c <= b).unwrap_or(true),
+        _ => false,
+    };
+    let id = hex::encode(jaword_core::crypto::random_bytes(12).map_err(|e| VErr::Internal(format!("crypto: {e}")))?);
+    let t = now();
+    let fill = crate::fills::Fill {
+        id,
+        path: d.path.clone(),
+        kind: d.kind.clone(),
+        title: d.meta.title.clone(),
+        label,
+        by: a.label(),
+        token_id: a.token_id.clone(),
+        site: site.clone(),
+        amount_cents: r.amount_cents,
+        note: r.note.clone(),
+        created_at: t,
+        expires_at: t + crate::fills::TTL_SECONDS,
+        state: "pending".into(),
+        detail: String::new(),
+        auto,
+    };
+    let fill = app.fills.add(fill, t).map_err(|m| VErr::Conflict(m.into()))?;
+    let amount = r.amount_cents.map(|c| format!(", amount {}", crate::cards::money(c))).unwrap_or_default();
+    app.vault.note(&a, "fill.request", &d.path, "ok", &format!("on {site}{amount}{}", if auto { ", covered by the owner's rule" } else { "" }))?;
+    ok(fill)
+}
+
+async fn fill_status(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Query(q): Query<IdQ>) -> Res {
+    let a = actor(&app, &h, addr.ip())?;
+    let f = app.fills.get(&q.id, crate::store::now()).ok_or(VErr::NotFound)?;
+    // Whoever asked may watch their own request; a person may watch any they could approve.
+    let mine = f.token_id == a.token_id;
+    let approver = a.role != jaword_core::access::Role::Agent && a.can(jaword_core::access::Cap::Reveal, &f.path);
+    if !mine && !approver {
+        return Err(VErr::NotFound.into());
+    }
+    ok(f)
+}
+
+/// Requests waiting for this person's answer. Agents never see the queue.
+async fn fill_pending(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap) -> Res {
+    use jaword_core::access::{Cap, Role};
+    let a = actor(&app, &h, addr.ip())?;
+    if a.role == Role::Agent {
+        return Err(VErr::Forbidden.into());
+    }
+    let list: Vec<_> = app.fills.pending(crate::store::now()).into_iter().filter(|f| a.can(Cap::Reveal, &f.path)).collect();
+    ok(list)
+}
+
+/// The extension reports how a request ended. Only someone who could reveal
+/// the item may answer, and never an agent.
+async fn fill_resolve(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<FillResolveReq>) -> Res {
+    use jaword_core::access::{Cap, Role};
+    let a = actor(&app, &h, addr.ip())?;
+    if a.role == Role::Agent {
+        return Err(VErr::Forbidden.into());
+    }
+    if !matches!(r.outcome.as_str(), "filled" | "declined" | "failed") {
+        return Err(VErr::BadRequest("outcome must be filled, declined or failed".into()).into());
+    }
+    if r.detail.len() > 200 || r.detail.chars().any(|c| c.is_control()) {
+        return Err(VErr::BadRequest("detail must be one line of at most 200 characters".into()).into());
+    }
+    let t = crate::store::now();
+    let f = app.fills.get(&r.id, t).ok_or(VErr::NotFound)?;
+    if !a.can(Cap::Reveal, &f.path) {
+        return Err(VErr::Forbidden.into());
+    }
+    let done = app.fills.resolve(&r.id, &r.outcome, &r.detail, t).ok_or_else(|| VErr::Conflict("that request was already answered or ran out of time".into()))?;
+    app.vault.note(&a, &format!("fill.{}", r.outcome), &done.path, if r.outcome == "filled" { "ok" } else { "denied" }, &format!("for {} on {}", done.by, done.site))?;
+    ok(done)
 }
 
 async fn delete(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<PathReq>) -> Res {
@@ -712,6 +882,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/secrets/move", post(move_secret))
         .route("/v1/secrets/restore", post(restore))
         .route("/v1/secrets/ledger", post(ledger))
+        .route("/v1/fill/request", post(fill_request))
+        .route("/v1/fill/status", get(fill_status))
+        .route("/v1/fill/pending", get(fill_pending))
+        .route("/v1/fill/resolve", post(fill_resolve))
         .route("/v1/rotation/prepare", post(rotation_prepare))
         .route("/v1/rotation/trust", post(rotation_trust))
         .route("/v1/rotation/test", post(rotation_test))

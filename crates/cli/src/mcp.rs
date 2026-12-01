@@ -93,6 +93,16 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {"path": path, "version": {"type": "integer"}}, "required": ["path", "version"]}
         },
         {
+            "name": "fill_request",
+            "description": "Ask the owner to have a vault item typed into the web page that is open in their browser: a login, a card, a gift card or a person's details. The owner approves in the jaword browser extension, which fills the page; you never see the value. Use this instead of asking for a password or card number. Waits up to about two minutes and returns how it ended: filled, declined, failed (no matching fields on the page) or expired (nobody answered). Tell the owner to click the jaword icon in their browser. Filling a card is not a purchase: confirm the item and total with the owner before submitting any payment.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": path,
+                "site": {"type": "string", "description": "Host name of the page it should be filled on, e.g. example.com. The extension refuses if the open tab is a different site."},
+                "amount_cents": {"type": "integer", "minimum": 1, "description": "For a payment: the total in cents, exactly as shown on the page. Shown to the owner."},
+                "note": {"type": "string", "description": "One short line telling the owner what this is for"}
+            }, "required": ["path", "site"]}
+        },
+        {
             "name": "username_generate",
             "description": "Make up a username that is not tied to the owner's name, for signing up somewhere new. Stores nothing; pass the result as `username` when creating the login. Default looks like quietfalcon482.",
             "inputSchema": {"type": "object", "properties": {
@@ -273,6 +283,24 @@ fn call(c: &Client, name: &str, args: &Value) -> Result<Value, ApiError> {
         )
         .map_err(|m| ApiError { status: 400, message: m }),
         "secret_restore" => c.post("/v1/secrets/restore", &json!({"path": arg(args, "path")?, "version": args["version"].as_i64().ok_or_else(|| ApiError { status: 400, message: "missing integer argument `version`".into() })?})),
+        "fill_request" => {
+            let mut body = json!({"path": arg(args, "path")?, "site": arg(args, "site")?, "note": args["note"].as_str().unwrap_or("")});
+            if let Some(c) = args["amount_cents"].as_i64() {
+                body["amount_cents"] = json!(c);
+            }
+            let made = c.post("/v1/fill/request", &body)?;
+            let id = made["id"].as_str().unwrap_or("").to_string();
+            // Wait for the owner's answer; the vault closes the request after two minutes.
+            let mut last = made;
+            for _ in 0..65 {
+                if last["state"] != "pending" {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                last = c.get(&format!("/v1/fill/status?id={id}"))?;
+            }
+            Ok(json!({"state": last["state"], "detail": last["detail"], "item": last["title"], "site": last["site"]}))
+        }
         "username_generate" => Ok(json!({"username": make_username(args)?})),
         "person_list" => {
             let all = c.list(args["prefix"].as_str().unwrap_or(""))?;

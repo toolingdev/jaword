@@ -1,0 +1,254 @@
+// The popup: set up, sign in, answer agents, find an item, fill it.
+// Opening the popup is what gives the extension access to the current tab
+// (activeTab), so nothing runs on a page until you click the jaword icon.
+const app = document.getElementById("app");
+let tab = null, host = "", items = [], note = null;
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid !== false && kid != null) el.append(kid);
+  return el;
+}
+const show = (...kids) => app.replaceChildren(...kids.flat().filter(Boolean));
+const top = (right) => h("div", { class: "top" }, h("h1", {}, "jaword"), h("span", { class: "site" }, host || ""), right);
+const say = (kind, text) => { note = h("div", { class: "note " + kind, role: "status" }, text); };
+
+async function copy(text, done) {
+  try { await navigator.clipboard.writeText(text); say("ok", done); } catch (_) { say("bad", "Copy failed."); }
+}
+const originPattern = (origin) => origin.replace(/\/+$/, "") + "/*";
+const hasAccess = (origin) => chrome.permissions.contains({ origins: [originPattern(origin)] });
+
+// ---- first run: where is the vault ---------------------------------------
+function viewSetup(current) {
+  const url = h("input", { type: "url", placeholder: "https://vault.example.net", value: current || "", required: true, autofocus: true, "aria-label": "Vault address" });
+  const err = h("div", {});
+  show(top(),
+    h("p", { class: "lead" }, "Where is your vault? Use the same address you open it at in the browser."),
+    h("form", { onsubmit: (e) => {
+      e.preventDefault();
+      let u;
+      try { u = new URL(url.value.trim()); } catch (_) { u = null; }
+      if (!u || u.protocol !== "https:") { err.replaceChildren(h("div", { class: "note bad" }, "The address must start with https://")); return; }
+      // Save first: the browser's permission prompt can close this popup.
+      chrome.storage.local.set({ vault: u.origin });
+      chrome.permissions.request({ origins: [originPattern(u.origin)] }).then(main, main);
+    } }, url, err, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, "Connect"))),
+    h("p", {}, "The extension talks only to this address. It asks before touching any other site."));
+}
+
+function viewPermit(vault) {
+  show(top(),
+    h("p", { class: "lead" }, "Allow the extension to talk to your vault."),
+    h("code", {}, vault),
+    h("div", { class: "row" },
+      h("button", { class: "btn primary", onclick: () => chrome.permissions.request({ origins: [originPattern(vault)] }).then(main, main) }, "Allow"),
+      h("button", { class: "btn quiet", onclick: () => viewSetup(vault) }, "Change address")));
+}
+
+// ---- sign in ---------------------------------------------------------------
+function viewLock(vault) {
+  const pass = h("input", { type: "password", autocomplete: "off", placeholder: "Passphrase", required: true, autofocus: true, "aria-label": "Passphrase" });
+  const err = h("div", {});
+  const btn = h("button", { class: "btn primary", type: "submit" }, "Unlock");
+  show(top(),
+    h("p", { class: "lead" }, "Enter your vault passphrase."),
+    h("form", { onsubmit: async (e) => {
+      e.preventDefault(); btn.disabled = true; err.replaceChildren();
+      try {
+        const r = await J.api("POST", "/v1/sys/login", { credential: pass.value, scope: "fill" }, { anonymous: true });
+        await J.setSession(r.token, r.expires_at);
+        pass.value = "";
+        main();
+      } catch (ex) {
+        btn.disabled = false;
+        if (ex.status === 403) {
+          // The vault pins which origins may call it; this extension is not on the list yet.
+          err.replaceChildren(h("div", { class: "note warn" }, "The vault does not know this extension yet. Add this line to the vault's settings file and restart it:"),
+            h("code", {}, "JAWORD_ALLOWED_ORIGINS=" + location.origin));
+        } else {
+          err.replaceChildren(h("div", { class: "note bad" }, ex.status === 401 ? "That passphrase is not right." : ex.message));
+          pass.select();
+        }
+      }
+    } }, pass, err, h("div", { class: "row" }, btn, h("button", { class: "btn quiet", type: "button", onclick: () => viewSetup(vault) }, "Change vault"))),
+    h("p", {}, "You stay signed in until you close the browser, for 12 hours at most. The extension can find and fill items and save a new login; it cannot edit or delete anything."));
+}
+
+// ---- the main view ---------------------------------------------------------
+const siteOf = (s) => J.hostOf((s.meta && s.meta.url) || "");
+const forThisSite = (s) => !!host && !!siteOf(s) && (J.covers(siteOf(s), host) || J.covers(host, siteOf(s)));
+
+async function doFill(item, request) {
+  note = null;
+  try {
+    const filled = await J.fillItem(tab.id, item);
+    if (filled.length) {
+      say("ok", "Filled: " + filled.join(", ") + ".");
+      if (request) await J.api("POST", "/v1/fill/resolve", { id: request.id, outcome: "filled", detail: filled.join(", ") });
+      return viewMain();
+    }
+    // Payment forms often sit in a frame from another company. Ask to reach it.
+    const frames = [];
+    for (const o of await J.frameOrigins(tab.id)) if (!(await hasAccess(o))) frames.push(o);
+    if (frames.length && J.FILLABLE[item.kind] === "card") {
+      await chrome.storage.session.set({ resume: { path: item.path, tabId: tab.id, request: request ? request.id : null } });
+      return show(top(),
+        h("p", { class: "lead" }, "This page keeps its payment form inside a frame from:"),
+        frames.map((o) => h("code", {}, o)),
+        h("p", {}, "Allow jaword to fill there? Open the popup again afterwards and it carries on."),
+        h("div", { class: "row" },
+          h("button", { class: "btn primary", onclick: () => chrome.permissions.request({ origins: frames.map(originPattern) }).then(main, main) }, "Allow and fill"),
+          h("button", { class: "btn quiet", onclick: async () => { await chrome.storage.session.remove("resume"); main(); } }, "Cancel")));
+    }
+    say("warn", "No matching fields on this page. Use the copy buttons instead.");
+    if (request) await J.api("POST", "/v1/fill/resolve", { id: request.id, outcome: "failed", detail: "no matching fields on the page" });
+  } catch (ex) { say("bad", ex.message); }
+  viewMain();
+}
+
+function itemRow(s, opts) {
+  const fillable = !!J.FILLABLE[s.kind];
+  const login = s.kind === "password" || s.kind === "api_key";
+  // A login saved for another site needs a second, deliberate click.
+  const elsewhere = login && !!siteOf(s) && !forThisSite(s);
+  const fillBtn = fillable && h("button", { class: "btn small primary", title: "Fill into this page", onclick: () => {
+    if (elsewhere && !fillBtn.dataset.sure) {
+      fillBtn.dataset.sure = "1"; fillBtn.textContent = "Fill anyway";
+      note = h("div", { class: "note warn" }, `Saved for ${siteOf(s)}, and this page is ${host || "something else"}. Click again only if you trust this page.`);
+      const old = app.querySelector(".note"); if (old) old.replaceWith(note); else app.append(note);
+      return;
+    }
+    doFill(s);
+  } }, "Fill");
+  const reveal = async () => (await J.api("POST", "/v1/secrets/reveal", { path: s.path })).value;
+  return h("li", { class: "item" },
+    h("div", { class: "what" }, h("div", { class: "name" }, J.titleOf(s)), h("div", { class: "sub" }, J.summary(s) || (opts && opts.sub) || s.kind.replace("_", " "))),
+    h("div", { class: "acts" },
+      fillBtn,
+      login && s.meta.username && h("button", { class: "btn small", title: "Copy the username", onclick: async () => { await copy(s.meta.username, "Username copied."); viewMain(); } }, "User"),
+      (login || !fillable) && h("button", { class: "btn small", title: "Copy the password or value", onclick: async () => {
+        try { await copy(await reveal(), "Copied. Clear your clipboard when you are done."); } catch (ex) { say("bad", ex.message); }
+        viewMain();
+      } }, "Copy")));
+}
+
+function askCard(f) {
+  const item = items.find((s) => s.path === f.path);
+  const wrongSite = !J.covers(f.site, host);
+  const who = f.by.split(":")[0];
+  const amount = f.amount_cents ? ` for ${J.usd(f.amount_cents)}` : "";
+  return h("div", { class: "ask" + (wrongSite ? " stop" : "") },
+    h("div", { class: "who" }, `${who} wants to fill ${f.title || f.path}${f.label ? " (" + f.label + ")" : ""}${amount}`),
+    h("div", { class: "where" }, "on " + f.site),
+    f.note && h("div", { class: "sub" }, f.note),
+    wrongSite && h("p", {}, `This tab is ${host || "not a web page"}, not ${f.site}. Open the right page, then click the jaword icon again.`),
+    h("div", { class: "row" },
+      h("button", { class: "btn small primary", disabled: wrongSite || !item, onclick: () => doFill(item, f) }, "Approve and fill"),
+      h("button", { class: "btn small", onclick: async () => {
+        try { await J.api("POST", "/v1/fill/resolve", { id: f.id, outcome: "declined", detail: "" }); say("ok", "Declined."); } catch (ex) { say("bad", ex.message); }
+        viewMain();
+      } }, "Decline")));
+}
+
+// A card with a standing agent rule for this site: offer to let it work without the popup.
+async function ruleOffer() {
+  const s = items.find((x) => x.meta && x.meta.agent_fill && J.covers(x.meta.agent_fill.site, host));
+  if (!s || !tab.url || !tab.url.startsWith("https://")) return null;
+  const origin = new URL(tab.url).origin;
+  if (await hasAccess(origin)) return null;
+  return h("p", {}, `Your rule lets agents fill ${J.titleOf(s)} on ${s.meta.agent_fill.site} up to ${J.usd(s.meta.agent_fill.max_cents)} without asking. That only works once jaword may reach this site. `,
+    h("button", { class: "link", onclick: () => chrome.permissions.request({ origins: [originPattern(origin)] }).then(main, main) }, "Allow on this site"));
+}
+
+async function saveLogin() {
+  note = null;
+  let found = null;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["fill.js"] });
+    const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => window.__jaword.read() });
+    found = r && r.result;
+  } catch (_) { /* a page the browser does not let extensions touch */ }
+  if (!found) { say("warn", "Type the username and password into the page first, then save."); return viewMain(); }
+  const name = h("input", { type: "text", value: host, required: true, autofocus: true, "aria-label": "Name" });
+  const err = h("div", {});
+  show(top(),
+    h("p", { class: "lead" }, `Save this login${found.username ? " for " + found.username : ""}?`),
+    h("form", { onsubmit: async (e) => {
+      e.preventDefault();
+      const slug = name.value.toLowerCase().normalize("NFKD").replace(/[^a-z0-9._-]+/g, "-").replace(/\.{2,}/g, ".").replace(/^[^a-z0-9]+|[-.]+$/g, "").slice(0, 60) || "login";
+      const meta = { title: name.value.trim(), username: found.username, url: new URL(tab.url).origin, notes: "", tags: [] };
+      for (const path of [slug, slug + "-2", slug + "-3"]) {
+        try {
+          await J.api("POST", "/v1/secrets/create", { path, kind: "password", meta, value: found.password });
+          found = null; say("ok", "Saved to the vault."); return main();
+        } catch (ex) { if (ex.status !== 409) { err.replaceChildren(h("div", { class: "note bad" }, ex.message)); return; } }
+      }
+      err.replaceChildren(h("div", { class: "note bad" }, "The vault already has items with that name. Pick another."));
+    } }, h("label", {}, "Name"), name, err,
+      h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, "Save"), h("button", { class: "btn quiet", type: "button", onclick: () => { found = null; viewMain(); } }, "Cancel"))));
+}
+
+let query = "";
+async function viewMain() {
+  let pending = [];
+  try { pending = await J.api("GET", "/v1/fill/pending"); } catch (_) { /* keep going without the queue */ }
+  chrome.action.setBadgeText({ text: pending.length ? String(pending.length) : "" });
+  const search = h("input", { type: "search", placeholder: "Search the vault", value: query, autofocus: !pending.length, "aria-label": "Search the vault" });
+  const listEl = h("div", {});
+  const draw = () => {
+    const q = query.trim().toLowerCase();
+    const match = (s) => [J.titleOf(s), s.path, s.meta.username, s.meta.url, J.summary(s)].join(" ").toLowerCase().includes(q);
+    if (q) {
+      const hits = items.filter(match).slice(0, 30);
+      return listEl.replaceChildren(hits.length ? h("ul", { class: "list" }, hits.map((s) => itemRow(s))) : h("div", { class: "empty" }, "Nothing in the vault matches."));
+    }
+    const here = items.filter(forThisSite);
+    const cards = items.filter((s) => s.kind === "card" || s.kind === "gift_card");
+    const people = items.filter((s) => s.kind === "identity");
+    listEl.replaceChildren(
+      h("h2", {}, host ? "For " + host : "This page"),
+      here.length ? h("ul", { class: "list" }, here.map((s) => itemRow(s))) : h("div", { class: "empty" }, "No saved login for this site. Search above to use another."),
+      cards.length > 0 && h("h2", {}, "Cards"), cards.length > 0 && h("ul", { class: "list" }, cards.map((s) => itemRow(s))),
+      people.length > 0 && h("h2", {}, "People and addresses"), people.length > 0 && h("ul", { class: "list" }, people.map((s) => itemRow(s))));
+  };
+  search.addEventListener("input", () => { query = search.value; draw(); });
+  draw();
+  show(top(h("button", { class: "btn small quiet", title: "Sign out of the extension", onclick: async () => { try { await J.api("POST", "/v1/logout", {}); } catch (_) { /* already gone */ } await J.clearSession(); main(); } }, "Lock")),
+    pending.map(askCard),
+    await ruleOffer(),
+    search, listEl, note,
+    h("div", { class: "row" }, h("button", { class: "btn small", onclick: saveLogin }, "Save the login on this page")));
+}
+
+// ---- start -----------------------------------------------------------------
+async function main() {
+  try { [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); } catch (_) { tab = null; }
+  host = tab && tab.url ? J.hostOf(tab.url) : "";
+  const vault = await J.vaultUrl();
+  if (!vault) return viewSetup();
+  if (!(await hasAccess(vault))) return viewPermit(vault);
+  if (!(await J.token())) return viewLock(vault);
+  // Make sure the background check for agent requests is running.
+  chrome.alarms.create("jaword-poll", { periodInMinutes: 0.5 });
+  try { items = await J.api("GET", "/v1/secrets"); }
+  catch (ex) {
+    if (ex.status === 401 || ex.status === 503) return viewLock(vault);
+    return show(top(), h("div", { class: "note bad" }, ex.message), h("div", { class: "row" }, h("button", { class: "btn", onclick: main }, "Try again"), h("button", { class: "btn quiet", onclick: () => viewSetup(vault) }, "Change vault")));
+  }
+  // Carry on with a fill that was waiting for access to a payment frame.
+  const { resume } = await chrome.storage.session.get("resume");
+  if (resume) {
+    await chrome.storage.session.remove("resume");
+    const item = items.find((s) => s.path === resume.path);
+    if (item && tab && resume.tabId === tab.id) return doFill(item, resume.request ? { id: resume.request } : null);
+  }
+  viewMain();
+}
+main();
