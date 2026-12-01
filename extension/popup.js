@@ -201,7 +201,7 @@ async function viewMain() {
   try { pending = await J.api("GET", "/v1/fill/pending"); } catch (_) { /* keep going without the queue */ }
   chrome.action.setBadgeText({ text: pending.length ? String(pending.length) : "" });
   const search = h("input", { type: "search", placeholder: "Search the vault", value: query, autofocus: !pending.length, "aria-label": "Search the vault" });
-  const listEl = h("div", {});
+  const listEl = h("div", { class: "scroll" });
   const draw = () => {
     const q = query.trim().toLowerCase();
     const match = (s) => [J.titleOf(s), s.path, s.meta.username, s.meta.url, J.summary(s)].join(" ").toLowerCase().includes(q);
@@ -212,11 +212,16 @@ async function viewMain() {
     const here = items.filter(forThisSite);
     const cards = items.filter((s) => s.kind === "card" || s.kind === "gift_card");
     const people = items.filter((s) => s.kind === "identity");
+    const shown = new Set([...here, ...cards, ...people]);
+    const rest = items.filter((s) => !shown.has(s)).sort((a, b) => J.titleOf(a).localeCompare(J.titleOf(b)));
+    const section = (title, list) => (list.length ? [h("h2", {}, title), h("ul", { class: "list" }, list.map((s) => itemRow(s)))] : []);
+    // replaceChildren would print a stray `false`, so every part here is a node.
     listEl.replaceChildren(
       h("h2", {}, host ? "For " + host : "This page"),
-      here.length ? h("ul", { class: "list" }, here.map((s) => itemRow(s))) : h("div", { class: "empty" }, "No saved login for this site. Search above to use another."),
-      cards.length > 0 && h("h2", {}, "Cards"), cards.length > 0 && h("ul", { class: "list" }, cards.map((s) => itemRow(s))),
-      people.length > 0 && h("h2", {}, "People and addresses"), people.length > 0 && h("ul", { class: "list" }, people.map((s) => itemRow(s))));
+      here.length ? h("ul", { class: "list" }, here.map((s) => itemRow(s))) : h("div", { class: "empty" }, "No saved login for this site."),
+      ...section("Cards", cards),
+      ...section("People and addresses", people),
+      ...section("Everything else", rest));
   };
   search.addEventListener("input", () => { query = search.value; draw(); });
   draw();

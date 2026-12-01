@@ -12,11 +12,11 @@
 // Runs the real popup scripts in an ordinary page, with a stand-in for the
 // browser's extension API and canned answers from the vault. It catches what
 // a syntax check cannot: scripts that fail to load, and screens that fail to
-// draw. Choose the starting state with ?state=setup|lock|main|ask|badlogin.
+// draw. Choose the starting state with ?state=setup|lock|main|ask|badlogin|sparse.
 // Wrapped so the harness's own names cannot clash with the popup's.
 (() => {
 const want = new URLSearchParams(location.search).get("state") || "main";
-const mem = { local: want === "setup" ? {} : { vault: "https://vault.example.net" }, session: ["main", "ask"].includes(want) ? { token: "jw_test", exp: Date.now() / 1000 + 3600 } : {} };
+const mem = { local: want === "setup" ? {} : { vault: "https://vault.example.net" }, session: ["main", "ask", "sparse"].includes(want) ? { token: "jw_test", exp: Date.now() / 1000 + 3600 } : {} };
 const area = (name) => ({
   get: async (keys) => { const out = {}; for (const k of [].concat(keys)) if (k in mem[name]) out[k] = mem[name][k]; return out; },
   set: async (obj) => { Object.assign(mem[name], obj); },
@@ -47,7 +47,8 @@ window.fetch = async (url, opts) => {
   window.harness.calls.push((opts.method || "GET") + " " + path);
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
   if (path === "/v1/sys/login") return want === "badlogin" ? reply(403, { error: "forbidden", message: "host or origin not allowed" }) : reply(200, { token: "jw_test", expires_at: Date.now() / 1000 + 3600 });
-  if (path === "/v1/secrets") return reply(200, items);
+  // sparse: a vault with logins only, the case that once printed "falsefalse".
+  if (path === "/v1/secrets") return reply(200, want === "sparse" ? items.filter((s) => s.kind === "password" || s.kind === "api_key") : items);
   if (path === "/v1/fill/pending") return reply(200, want === "ask" ? [{ id: "r1", path: "cards/visa", kind: "card", title: "Everyday Visa", label: "Visa ending 1111", by: "claude-mac:abc", site: "example.com", amount_cents: 4200, note: "Monthly bill", auto: false }, { id: "r2", path: "cards/gift", kind: "gift_card", title: "Gift card", label: "Shop ending 6076", by: "claude-mac:abc", site: "elsewhere.example.net", amount_cents: null, note: "", auto: false }] : []);
   if (path === "/v1/secrets/reveal") return reply(200, { value: "test-value" });
   return reply(200, { ok: true });
