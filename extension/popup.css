@@ -57,3 +57,5 @@ label { display: block; font-size: 12.5px; color: var(--mute); margin: 10px 0 4p
 .note.ok { background: #35d07f18; color: var(--green); }
 .note.bad { background: #ff525218; color: var(--red); }
 .note.warn { background: #ffb02e18; color: var(--amber); }
+.check { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; color: var(--text); font-size: 13px; cursor: pointer; }
+.check input { accent-color: var(--blue); margin: 0; }

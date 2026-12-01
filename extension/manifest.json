@@ -1,14 +1,44 @@
 {
   "manifest_version": 3,
   "name": "jaword",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Fill logins, cards and addresses from your own jaword vault. Agents can ask; you approve.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjGxhem3ylfJLtrG8vu1cWeSKR/0X3BrkZ/0Ca0nnI0rdPk/tI9A/+Ied9e0BELCkfRWfjFNNTMnz6obHTDOOX1s4E7W4H67AmnO2IKntQxVAdtPtvcJW9VP89sbwwTkjhUpRmtiAdZcWId6SPAEC/2trRhSasbFlvo4Hi4Ly6+jOqmI46Du6gCYMm/2YvLTBsM1bUulseYeoulfykHLEBlfRxCQz3Og8Lx7giG8iM6g7SybphcHGD15RbxEUf+V55dpEZnHDVyI6FavNevhvUpQGRY0yl6n/E9jksxSaLVktZhdronD/+rhLWKDCdXs/kYP1+5DKxB1pqIbawyeAtQIDAQAB",
   "minimum_chrome_version": "121",
-  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
-  "action": { "default_popup": "popup.html", "default_title": "jaword", "default_icon": { "16": "icons/16.png", "32": "icons/32.png" } },
-  "permissions": ["activeTab", "scripting", "storage", "alarms"],
-  "optional_host_permissions": ["https://*/*"],
-  "background": { "service_worker": "background.js", "scripts": ["shared.js", "background.js"] },
-  "browser_specific_settings": { "gecko": { "id": "jaword@toolingdev", "strict_min_version": "128.0" } }
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "jaword",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "shared.js",
+      "background.js"
+    ]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "jaword@toolingdev",
+      "strict_min_version": "128.0"
+    }
+  }
 }

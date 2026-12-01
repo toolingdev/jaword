@@ -32,7 +32,7 @@ window.chrome = {
   scripting: { executeScript: async (o) => { window.harness.calls.push(o.files ? "inject" : "fill"); return [{ result: o.files ? null : { filled: ["username"], fields: 2, user: true, pass: false, card: false, address: false } }]; } },
   action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
   alarms: { create: () => {} },
-  runtime: { id: "harness" },
+  runtime: { id: "harness", sendMessage: () => {}, lastError: null },
 };
 const items = [
   { path: "web/example", kind: "password", balance_cents: null, meta: { title: "Example", username: "quietfalcon482", url: "https://example.com", notes: "", tags: [] } },

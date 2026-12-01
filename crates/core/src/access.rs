@@ -51,6 +51,10 @@ pub enum Cap {
     /// the fixed path `sys/update`. The signature, not this capability, is
     /// what decides whether code is accepted.
     Upgrade,
+    /// Have items filled into web pages by the owner's browser extension
+    /// without the owner approving each time. The value still never comes
+    /// back to the caller. Without this, every fill waits for approval.
+    Autofill,
 }
 
 impl Cap {
@@ -65,6 +69,7 @@ impl Cap {
             "reveal" => Cap::Reveal,
             "delete" => Cap::Delete,
             "upgrade" => Cap::Upgrade,
+            "autofill" => Cap::Autofill,
             _ => return None,
         })
     }

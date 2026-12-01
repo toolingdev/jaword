@@ -153,7 +153,40 @@ pub struct Meta {
 pub struct FillRule {
     /// Host the rule applies to, e.g. `example.com` (subdomains included).
     pub site: String,
+    /// Cards: the largest amount an agent may state. Logins: always 0.
+    #[serde(default)]
     pub max_cents: i64,
+    /// Name of the one agent token the rule is for; empty means any agent.
+    #[serde(default)]
+    pub agent: String,
+}
+
+/// Host of a saved web address, lowercase and without `www.`; empty when
+/// there is none. `https://www.Example.com:8443/login?x` -> `example.com`.
+pub fn host_of(url: &str) -> String {
+    let rest = url.trim().split_once("://").map(|(_, r)| r).unwrap_or(url.trim());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    if valid_site(&host) { host } else { String::new() }
+}
+
+fn fillable_login(kind: &str) -> bool {
+    matches!(kind, "password" | "api_key")
+}
+
+fn check_fill_rule(kind: &str, rule: &FillRule) -> R<()> {
+    if !valid_site(&rule.site) {
+        return bad("the site for an agent rule must be a host name like example.com");
+    }
+    if rule.agent.len() > 64 || rule.agent.chars().any(|c| c.is_control()) {
+        return bad("the agent name in a rule is not valid");
+    }
+    let amount_ok = if cards::is_card_kind(kind) { (1..=cards::MAX_CENTS).contains(&rule.max_cents) } else { rule.max_cents == 0 };
+    if !amount_ok {
+        return bad("the amount for an agent rule is out of range");
+    }
+    Ok(())
 }
 
 /// Lowercase host name: letters, digits, dots and dashes, at least one dot.
@@ -170,10 +203,11 @@ pub fn site_covers(site: &str, host: &str) -> bool {
     host == site || host.strip_suffix(site).map(|rest| rest.ends_with('.')).unwrap_or(false)
 }
 
-/// Only an admin decides when agents may skip the approval prompt, and only
-/// for cards. Anyone else's edit keeps whatever rule is already there.
+/// Only an admin edits the rule through a normal update; anyone else's edit
+/// keeps whatever rule is already there. (The owner can also set one from
+/// the browser extension by ticking "always allow": see `remember_fill`.)
 fn settle_fill_rule(a: &Actor, kind: &str, meta: &mut Meta, old: Option<&Meta>) -> R<()> {
-    if !cards::is_card_kind(kind) {
+    if !(cards::is_card_kind(kind) || fillable_login(kind)) {
         meta.agent_fill = None;
         return Ok(());
     }
@@ -182,12 +216,7 @@ fn settle_fill_rule(a: &Actor, kind: &str, meta: &mut Meta, old: Option<&Meta>) 
         return Ok(());
     }
     if let Some(rule) = &meta.agent_fill {
-        if !valid_site(&rule.site) {
-            return bad("the site for an agent rule must be a host name like example.com");
-        }
-        if !(1..=cards::MAX_CENTS).contains(&rule.max_cents) {
-            return bad("the amount for an agent rule is out of range");
-        }
+        check_fill_rule(kind, rule)?;
     }
     Ok(())
 }
@@ -849,6 +878,31 @@ impl Vault {
         self.with_keys(|k| audit_tx(&self.db(), k, actor, action, path, outcome, detail))
     }
 
+    /// The owner ticked "always allow" while approving a fill: keep that as
+    /// the item's standing rule. Any person who could reveal the item may do
+    /// this; an agent never can.
+    pub fn remember_fill(&self, a: &Actor, path: &str, rule: FillRule) -> R<()> {
+        let r = (|| {
+            if a.role == Role::Agent {
+                return Err(VErr::Forbidden);
+            }
+            a.require(Cap::Reveal, path)?;
+            self.with_keys(|k| {
+                let db = self.db();
+                let s = self.load(&db, k, path)?;
+                check_fill_rule(&s.kind, &rule)?;
+                let mut meta: Meta = serde_json::from_slice(&crypto::open(&k.meta, &aad_meta(&s.id), &s.meta_blob)?)?;
+                meta.agent_fill = Some(rule.clone());
+                db.execute(
+                    "UPDATE secrets SET meta_blob=?1, updated_at=?2 WHERE id=?3",
+                    params![crypto::seal(&k.meta, &aad_meta(&s.id), &serde_json::to_vec(&meta)?)?, now(), s.id],
+                )?;
+                Ok(())
+            })
+        })();
+        self.logged(a, "fill.rule", path, r)
+    }
+
     /// Record something that happened outside the store (a fill request and
     /// how it ended) in the same tamper-evident log.
     pub fn note(&self, a: &Actor, action: &str, path: &str, outcome: &str, detail: &str) -> R<()> {
@@ -1038,6 +1092,54 @@ impl Vault {
                 })
             })
             .collect()
+    }
+
+    /// Give or take away an agent token's `autofill` permission, on every
+    /// folder rule it has. This is the one thing about a token that can be
+    /// changed after it is made: everything else needs a new token.
+    pub fn set_token_autofill(&self, a: &Actor, id: &str, on: bool) -> R<()> {
+        let r = (|| {
+            a.require_admin()?;
+            self.with_keys(|k| {
+                let db = self.db();
+                let row: Option<(String, Vec<u8>, String, String, Option<i64>, Option<i64>, Vec<u8>)> = db
+                    .query_row(
+                        "SELECT name,mac,role,rules,expires_at,revoked_at,row_mac FROM tokens WHERE id=?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    )
+                    .optional()?;
+                let (name, mac, role, rules, exp, rev, row_mac) = row.ok_or(VErr::NotFound)?;
+                // Check the row is as the vault wrote it before changing it:
+                // re-signing a row someone edited by hand would bless the edit.
+                if !crypto::ct_eq(&token_row_mac(k, id, &name, &mac, &role, &rules, exp, rev), &row_mac) {
+                    return Err(VErr::Internal("token row failed its integrity check".into()));
+                }
+                if role_parse(&role)? != Role::Agent {
+                    return bad("only agent tokens take the autofill permission; people approve their own fills");
+                }
+                let mut rules: Vec<Rule> = serde_json::from_str(&rules)?;
+                let mut touched = 0;
+                for rule in rules.iter_mut().filter(|r| r.path != access::SYS_UPDATE) {
+                    rule.caps.retain(|c| *c != Cap::Autofill);
+                    if on {
+                        rule.caps.push(Cap::Autofill);
+                    }
+                    touched += 1;
+                }
+                if touched == 0 {
+                    return bad("this token has no folder access to fill from");
+                }
+                rules.retain(|r| !r.caps.is_empty());
+                access::validate_rules(Role::Agent, &rules).map_err(|m| VErr::BadRequest(m.into()))?;
+                db.execute("UPDATE tokens SET rules=?1 WHERE id=?2", params![serde_json::to_string(&rules)?, id])?;
+                reseal_token_row(&db, k, id)
+            })
+        })();
+        let (o, d) = outcome(&r);
+        let safe_id: String = id.chars().filter(|c| c.is_ascii_hexdigit()).take(32).collect();
+        self.log(&a.label(), "token.autofill", "", o, &if r.is_ok() { format!("{safe_id} {}", if on { "on" } else { "off" }) } else { d })?;
+        r
     }
 
     pub fn revoke_token(&self, a: &Actor, id: &str) -> R<()> {
@@ -2169,7 +2271,7 @@ mod tests {
     fn agent_fill_rule_is_admin_only() {
         let (v, root, _) = vault();
         let val = |s: &str| Some(Zeroizing::new(s.to_string()));
-        let rule = || Some(FillRule { site: "example.com".into(), max_cents: 15_000 });
+        let rule = || Some(FillRule { site: "example.com".into(), max_cents: 15_000, agent: String::new() });
         let card = Meta { title: "pay".into(), agent_fill: rule(), ..Default::default() };
         let c = v.create(&root, "infra/pay", "card", card, val(r#"{"number":"4111111111111111"}"#), None).unwrap();
         assert_eq!(c.meta.agent_fill, rule());
@@ -2177,7 +2279,7 @@ mod tests {
         // An agent that may edit details cannot grant itself, widen or remove the rule.
         let a = agent(&v, &root, vec![Cap::List, Cap::Create, Cap::Update, Cap::Write]);
         let mut m = v.get(&a, "infra/pay").unwrap().secret.meta;
-        m.agent_fill = Some(FillRule { site: "evil.example".into(), max_cents: 99_999_999 });
+        m.agent_fill = Some(FillRule { site: "evil.example".into(), max_cents: 99_999_999, agent: String::new() });
         m.title = "renamed".into();
         let c = v.update(&a, "infra/pay", Some(m.clone()), None).unwrap();
         assert_eq!((c.meta.title.as_str(), c.meta.agent_fill.clone()), ("renamed", rule()));
@@ -2189,18 +2291,64 @@ mod tests {
 
         // The admin can change or clear it; nonsense is refused; other kinds never carry one.
         let mut m = v.get(&root, "infra/pay").unwrap().secret.meta;
-        m.agent_fill = Some(FillRule { site: "https://example.com/pay".into(), max_cents: 100 });
+        m.agent_fill = Some(FillRule { site: "https://example.com/pay".into(), max_cents: 100, agent: String::new() });
         assert!(matches!(v.update(&root, "infra/pay", Some(m.clone()), None), Err(VErr::BadRequest(_))));
-        m.agent_fill = Some(FillRule { site: "example.com".into(), max_cents: 0 });
+        m.agent_fill = Some(FillRule { site: "example.com".into(), max_cents: 0, agent: String::new() });
         assert!(matches!(v.update(&root, "infra/pay", Some(m.clone()), None), Err(VErr::BadRequest(_))));
         m.agent_fill = None;
         assert!(v.update(&root, "infra/pay", Some(m), None).unwrap().meta.agent_fill.is_none());
+        // A login can carry a rule too, but never an amount; a note cannot carry one at all.
         let pw = Meta { agent_fill: rule(), ..Default::default() };
-        assert!(v.create(&root, "infra/pw3", "password", pw, None, None).unwrap().meta.agent_fill.is_none());
+        assert!(matches!(v.create(&root, "infra/pw3", "password", pw, None, None), Err(VErr::BadRequest(_))));
+        let login_rule = FillRule { site: "example.com".into(), max_cents: 0, agent: "agent-1".into() };
+        let pw = Meta { agent_fill: Some(login_rule.clone()), ..Default::default() };
+        assert_eq!(v.create(&root, "infra/pw3", "password", pw, None, None).unwrap().meta.agent_fill, Some(login_rule.clone()));
+        let note = Meta { agent_fill: Some(login_rule.clone()), ..Default::default() };
+        assert!(v.create(&root, "infra/n1", "note", note, Some(Zeroizing::new("text".into())), None).unwrap().meta.agent_fill.is_none());
+
+        // "Always allow": a person who can reveal the item may set the rule; an agent may not.
+        let (ft, _) = v.login(PASS, SessionScope::Fill).unwrap();
+        let ext = v.authenticate(&ft).unwrap();
+        v.remember_fill(&ext, "infra/pay", FillRule { site: "shop.example.com".into(), max_cents: 4200, agent: "agent-1".into() }).unwrap();
+        assert_eq!(v.get(&root, "infra/pay").unwrap().secret.meta.agent_fill.unwrap().site, "shop.example.com");
+        assert!(matches!(v.remember_fill(&a, "infra/pay", login_rule.clone()), Err(VErr::Forbidden)));
+        assert!(matches!(v.remember_fill(&ext, "infra/pay", login_rule.clone()), Err(VErr::BadRequest(_))));
+
+        assert_eq!(host_of("https://www.Example.com:8443/login?x=1"), "example.com");
+        assert_eq!(host_of("signin.example.com/path"), "signin.example.com");
+        assert_eq!(host_of("https://user:pw@example.com"), "example.com");
+        assert_eq!((host_of(""), host_of("not a url"), host_of("http://localhost:3000")), (String::new(), String::new(), String::new()));
 
         assert!(site_covers("example.com", "example.com") && site_covers("example.com", "pay.example.com"));
         assert!(!site_covers("example.com", "notexample.com") && !site_covers("example.com", "example.com.evil.net"));
         assert!(valid_site("pay.example.com") && !valid_site("Example.com") && !valid_site("localhost") && !valid_site("a/b.com"));
+    }
+
+    #[test]
+    fn autofill_permission_is_per_agent() {
+        let (v, root, _) = vault();
+        let (id, tok) = v.create_token(&root, "helper", Role::Agent, vec![Rule { path: "infra/**".into(), caps: vec![Cap::List] }, Rule { path: access::SYS_UPDATE.into(), caps: vec![Cap::Upgrade] }], None).unwrap();
+        let me = || v.authenticate(&tok).unwrap();
+        assert!(!me().can(Cap::Autofill, "infra/x"));
+
+        // Only an admin flips it, and it lands on folder rules, not on the update rule.
+        assert!(matches!(v.set_token_autofill(&me(), &id, true), Err(VErr::Forbidden)));
+        v.set_token_autofill(&root, &id, true).unwrap();
+        assert!(me().can(Cap::Autofill, "infra/x") && !me().can(Cap::Autofill, "office/x") && !me().can(Cap::Autofill, access::SYS_UPDATE));
+        assert!(me().can(Cap::List, "infra/x") && !me().can(Cap::Reveal, "infra/x"));
+        v.set_token_autofill(&root, &id, true).unwrap();
+        v.set_token_autofill(&root, &id, false).unwrap();
+        assert!(!me().can(Cap::Autofill, "infra/x") && me().can(Cap::List, "infra/x"));
+
+        // Not for people, not for unknown tokens.
+        let (hid, _) = v.create_token(&root, "person", Role::Human, vec![Rule { path: "infra/**".into(), caps: vec![Cap::List] }], None).unwrap();
+        assert!(matches!(v.set_token_autofill(&root, &hid, true), Err(VErr::BadRequest(_))));
+        assert!(matches!(v.set_token_autofill(&root, "0000000000000000", true), Err(VErr::NotFound)));
+
+        // A row edited by hand is not blessed by toggling: the toggle refuses it.
+        v.db().execute("UPDATE tokens SET rules=?1 WHERE id=?2", params![r#"[{"path":"**","caps":["list","delete"]}]"#, id]).unwrap();
+        assert!(matches!(v.set_token_autofill(&root, &id, true), Err(VErr::Internal(_))));
+        assert!(matches!(v.authenticate(&tok), Err(VErr::Unauthorized)));
     }
 
     #[test]

@@ -282,6 +282,21 @@ struct FillResolveReq {
     outcome: String,
     #[serde(default)]
     detail: String,
+    /// "Always allow": keep this approval as the item's standing rule.
+    #[serde(default)]
+    remember: bool,
+}
+#[derive(Deserialize)]
+struct WaitQ {
+    /// Hold the answer up to this many seconds while nothing is waiting.
+    #[serde(default)]
+    wait: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutofillReq {
+    id: String,
+    on: bool,
 }
 #[derive(Deserialize)]
 struct PathQ {
@@ -623,12 +638,24 @@ async fn fill_request(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r
         "password" | "api_key" => d.meta.username.clone(),
         _ => return Err(VErr::BadRequest("only logins, cards and people can be filled into a page".into()).into()),
     };
-    // The owner's standing rule: this site, up to this amount, and never
-    // more than a gift card holds.
-    let auto = match (&d.meta.agent_fill, r.amount_cents) {
-        (Some(rule), Some(c)) => site_covers(&rule.site, &site) && c <= rule.max_cents && d.balance_cents.map(|b| c <= b).unwrap_or(true),
-        _ => false,
-    };
+    // When the owner has already decided, the extension fills without a prompt:
+    let is_card = crate::cards::is_card_kind(&d.kind);
+    let is_login = matches!(d.kind.as_str(), "password" | "api_key");
+    // 1. Their rule for this item: this site, this agent, and for a card an
+    //    amount within the limit and within what a gift card holds.
+    let by_rule = d.meta.agent_fill.as_ref().map(|rule| {
+        site_covers(&rule.site, &site)
+            && (rule.agent.is_empty() || rule.agent == a.name)
+            && (!is_card || matches!(r.amount_cents, Some(c) if c <= rule.max_cents && d.balance_cents.map(|b| c <= b).unwrap_or(true)))
+    }).unwrap_or(false);
+    // 2. This agent holds the autofill permission for the item. A login still
+    //    goes only to the site it was saved for; anywhere else, the owner is asked.
+    let saved = crate::store::host_of(&d.meta.url);
+    let by_cap = a.can(jaword_core::access::Cap::Autofill, &d.path) && (!is_login || saved.is_empty() || site_covers(&saved, &site));
+    // 3. They approved this same agent, item and site a moment ago.
+    let by_grant = app.fills.granted(&d.path, &site, &a.token_id, now());
+    // 4. A person's details hold nothing the agent cannot already read.
+    let auto = by_rule || by_cap || by_grant || d.kind == "identity";
     let id = hex::encode(jaword_core::crypto::random_bytes(12).map_err(|e| VErr::Internal(format!("crypto: {e}")))?);
     let t = now();
     let fill = crate::fills::Fill {
@@ -650,7 +677,8 @@ async fn fill_request(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r
     };
     let fill = app.fills.add(fill, t).map_err(|m| VErr::Conflict(m.into()))?;
     let amount = r.amount_cents.map(|c| format!(", amount {}", crate::cards::money(c))).unwrap_or_default();
-    app.vault.note(&a, "fill.request", &d.path, "ok", &format!("on {site}{amount}{}", if auto { ", covered by the owner's rule" } else { "" }))?;
+    let why = if by_rule { ", covered by the item's rule" } else if by_cap { ", covered by the agent's autofill permission" } else if by_grant { ", covered by a recent approval" } else { "" };
+    app.vault.note(&a, "fill.request", &d.path, "ok", &format!("on {site}{amount}{why}"))?;
     ok(fill)
 }
 
@@ -667,14 +695,22 @@ async fn fill_status(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Query(q
 }
 
 /// Requests waiting for this person's answer. Agents never see the queue.
-async fn fill_pending(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap) -> Res {
+async fn fill_pending(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Query(q): Query<WaitQ>) -> Res {
     use jaword_core::access::{Cap, Role};
     let a = actor(&app, &h, addr.ip())?;
     if a.role == Role::Agent {
         return Err(VErr::Forbidden.into());
     }
-    let list: Vec<_> = app.fills.pending(crate::store::now()).into_iter().filter(|f| a.can(Cap::Reveal, &f.path)).collect();
-    ok(list)
+    // The extension keeps one of these open so it hears about a request at
+    // once instead of on a timer. Nothing is held but the connection.
+    let until = std::time::Instant::now() + Duration::from_secs(q.wait.min(25));
+    loop {
+        let list: Vec<_> = app.fills.pending(crate::store::now()).into_iter().filter(|f| a.can(Cap::Reveal, &f.path)).collect();
+        if !list.is_empty() || std::time::Instant::now() >= until {
+            return ok(list);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
 }
 
 /// The extension reports how a request ended. Only someone who could reveal
@@ -698,6 +734,20 @@ async fn fill_resolve(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r
     }
     let done = app.fills.resolve(&r.id, &r.outcome, &r.detail, t).ok_or_else(|| VErr::Conflict("that request was already answered or ran out of time".into()))?;
     app.vault.note(&a, &format!("fill.{}", r.outcome), &done.path, if r.outcome == "filled" { "ok" } else { "denied" }, &format!("for {} on {}", done.by, done.site))?;
+    if r.outcome == "filled" {
+        // A fill the owner clicked through covers the next step of the same sign-in.
+        if !done.auto {
+            app.fills.grant(&done, t);
+        }
+        if r.remember {
+            let agent = done.by.split(':').next().unwrap_or("").to_string();
+            let is_card = crate::cards::is_card_kind(&done.kind);
+            // A card rule needs the amount as its ceiling; without one there is nothing to remember.
+            if !is_card || done.amount_cents.is_some() {
+                app.vault.remember_fill(&a, &done.path, crate::store::FillRule { site: done.site.clone(), max_cents: if is_card { done.amount_cents.unwrap_or(0) } else { 0 }, agent })?;
+            }
+        }
+    }
     ok(done)
 }
 
@@ -793,6 +843,12 @@ async fn token_create(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r
     Ok(Json(json!({"id": id, "token": token.as_str()})))
 }
 
+async fn token_autofill(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<AutofillReq>) -> Res {
+    let a = actor(&app, &h, addr.ip())?;
+    app.vault.set_token_autofill(&a, &r.id, r.on)?;
+    ok(json!({"id": r.id, "autofill": r.on}))
+}
+
 async fn token_revoke(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<RevokeReq>) -> Res {
     let a = actor(&app, &h, addr.ip())?;
     app.vault.revoke_token(&a, &r.id)?;
@@ -886,6 +942,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/fill/status", get(fill_status))
         .route("/v1/fill/pending", get(fill_pending))
         .route("/v1/fill/resolve", post(fill_resolve))
+        .route("/v1/tokens/autofill", post(token_autofill))
         .route("/v1/rotation/prepare", post(rotation_prepare))
         .route("/v1/rotation/trust", post(rotation_trust))
         .route("/v1/rotation/test", post(rotation_test))

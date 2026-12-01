@@ -65,6 +65,8 @@ function viewLock(vault) {
         const r = await J.api("POST", "/v1/sys/login", { credential: pass.value, scope: "fill" }, { anonymous: true });
         await J.setSession(r.token, r.expires_at);
         pass.value = "";
+        // Start listening for agent requests right away.
+        try { chrome.runtime.sendMessage({ wake: true }, () => void chrome.runtime.lastError); } catch (_) { /* no worker yet */ }
         main();
       } catch (ex) {
         btn.disabled = false;
@@ -85,7 +87,7 @@ function viewLock(vault) {
 const siteOf = (s) => J.hostOf((s.meta && s.meta.url) || "");
 const forThisSite = (s) => !!host && !!siteOf(s) && (J.covers(siteOf(s), host) || J.covers(host, siteOf(s)));
 
-async function doFill(item, request) {
+async function doFill(item, request, remember) {
   note = null;
   try {
     const filled = await J.fillItem(tab.id, item);
@@ -94,7 +96,9 @@ async function doFill(item, request) {
       // Sites that ask for the username first show the password box on the next screen.
       const more = filled.length === 1 && filled[0] === "username" && item.kind !== "identity" ? " When the page asks for the password, click jaword again." : "";
       say("ok", `Filled ${what} from ${J.titleOf(item)}.${more}`);
-      if (request) await J.api("POST", "/v1/fill/resolve", { id: request.id, outcome: "filled", detail: filled.join(", ") });
+      if (request) await J.api("POST", "/v1/fill/resolve", { id: request.id, outcome: "filled", detail: filled.join(", "), remember: !!remember });
+      // "Always allow" only works without a click if jaword may reach this site from now on.
+      if (remember && request.site) chrome.permissions.request({ origins: [`https://${request.site}/*`, `https://*.${request.site}/*`] }).catch(() => {});
       return viewMain();
     }
     // Payment forms often sit in a frame from another company. Ask to reach it.
@@ -165,27 +169,29 @@ function askCard(f) {
   const wrongSite = !J.covers(f.site, host);
   const who = f.by.split(":")[0];
   const amount = f.amount_cents ? ` for ${J.usd(f.amount_cents)}` : "";
+  const isCard = f.kind === "card" || f.kind === "gift_card";
+  // A card rule needs a ceiling, so "always" is offered only when the agent stated an amount.
+  const always = (!isCard || f.amount_cents) ? h("input", { type: "checkbox", id: "always-" + f.id }) : null;
   return h("div", { class: "ask" + (wrongSite ? " stop" : "") },
     h("div", { class: "who" }, `${who} wants to fill ${f.title || f.path}${f.label ? " (" + f.label + ")" : ""}${amount}`),
     h("div", { class: "where" }, "on " + f.site),
     f.note && h("div", { class: "sub" }, f.note),
     wrongSite && h("p", {}, `This tab is ${host || "not a web page"}, not ${f.site}. Open the right page, then click the jaword icon again.`),
+    always && !wrongSite && h("label", { class: "check", for: "always-" + f.id }, always, `Always allow ${who} on ${f.site}` + (isCard ? ` up to ${J.usd(f.amount_cents)}` : "")),
     h("div", { class: "row" },
-      h("button", { class: "btn small primary", disabled: wrongSite || !item, onclick: () => doFill(item, f) }, "Approve and fill"),
+      h("button", { class: "btn small primary", disabled: wrongSite || !item, onclick: () => doFill(item, f, always && always.checked) }, "Approve and fill"),
       h("button", { class: "btn small", onclick: async () => {
         try { await J.api("POST", "/v1/fill/resolve", { id: f.id, outcome: "declined", detail: "" }); say("ok", "Declined."); } catch (ex) { say("bad", ex.message); }
         viewMain();
       } }, "Decline")));
 }
 
-// A card with a standing agent rule for this site: offer to let it work without the popup.
-async function ruleOffer() {
-  const s = items.find((x) => x.meta && x.meta.agent_fill && J.covers(x.meta.agent_fill.site, host));
-  if (!s || !tab.url || !tab.url.startsWith("https://")) return null;
-  const origin = new URL(tab.url).origin;
-  if (await hasAccess(origin)) return null;
-  return h("p", {}, `Your rule lets agents fill ${J.titleOf(s)} on ${s.meta.agent_fill.site} up to ${J.usd(s.meta.agent_fill.max_cents)} without asking. That only works once jaword may reach this site. `,
-    h("button", { class: "link", onclick: () => chrome.permissions.request({ origins: [originPattern(origin)] }).then(main, main) }, "Allow on this site"));
+// Filling for an agent without your click needs standing access to the page.
+// Offer it once, in plain words; without it every request waits for a click.
+async function accessOffer() {
+  if (await chrome.permissions.contains({ origins: ["https://*/*"] })) return null;
+  return h("p", { class: "asks" }, "Agents you trust can fill without your click only on sites jaword may reach. ",
+    h("button", { class: "link", onclick: () => chrome.permissions.request({ origins: ["https://*/*"] }).then(main, main) }, "Allow on all sites"));
 }
 
 async function saveLogin() {
@@ -249,7 +255,7 @@ async function viewMain() {
   show(header(h("button", { class: "btn small quiet", title: "Sign out of the extension", onclick: async () => { try { await J.api("POST", "/v1/logout", {}); } catch (_) { /* already gone */ } await J.clearSession(); main(); } }, "Lock")),
     note, pageLine(),
     pending.map(askCard),
-    await ruleOffer(),
+    await accessOffer(),
     search, listEl,
     h("div", { class: "row" }, h("button", { class: "btn small", onclick: saveLogin }, "Save the login on this page")));
 }

@@ -375,3 +375,5 @@ dialog.palette { padding: 0; width: min(560px, calc(100% - 32px)); margin-top: 1
 .two.lead { margin-bottom: 14px; }
 .kv dd.bad { color: var(--red); }
 .gate .card .link { margin-top: 14px; }
+.switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: var(--mute); }
+.switch input { accent-color: var(--green); width: 16px; height: 16px; margin: 0; }

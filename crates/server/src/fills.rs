@@ -39,8 +39,19 @@ pub struct Fill {
     pub auto: bool,
 }
 
+/// How long an approval keeps covering the same agent, item and site, so a
+/// sign-in that asks for the username and then the password is one decision.
+pub const GRANT_SECONDS: i64 = 600;
+
+struct Grant {
+    path: String,
+    site: String,
+    token_id: String,
+    until: i64,
+}
+
 #[derive(Default)]
-pub struct Queue(Mutex<Vec<Fill>>);
+pub struct Queue(Mutex<Vec<Fill>>, Mutex<Vec<Grant>>);
 
 impl Queue {
     fn sweep(list: &mut Vec<Fill>, now: i64) {
@@ -76,6 +87,19 @@ impl Queue {
         let mut list = self.0.lock().unwrap_or_else(|p| p.into_inner());
         Self::sweep(&mut list, now);
         list.iter().filter(|f| f.state == "pending").cloned().collect()
+    }
+
+    /// The owner just approved this fill by hand: let the same agent finish
+    /// the same job on the same site without asking again for a few minutes.
+    pub fn grant(&self, f: &Fill, now: i64) {
+        let mut grants = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        grants.retain(|g| g.until > now);
+        grants.push(Grant { path: f.path.clone(), site: f.site.clone(), token_id: f.token_id.clone(), until: now + GRANT_SECONDS });
+    }
+
+    pub fn granted(&self, path: &str, site: &str, token_id: &str, now: i64) -> bool {
+        let grants = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        grants.iter().any(|g| g.until > now && g.path == path && g.site == site && g.token_id == token_id)
     }
 
     /// Close a pending request. Returns it as closed, or `None` when it is
@@ -132,6 +156,20 @@ mod tests {
         assert!(q.resolve("2", "filled", "", 2000 + TTL_SECONDS + 1).is_none());
         // Finished requests are forgotten after a while.
         assert!(q.get("2", 2000 + TTL_SECONDS + KEEP_FINISHED_SECONDS + 1).is_none());
+    }
+
+    #[test]
+    fn an_approval_covers_the_rest_of_the_sign_in() {
+        let q = Queue::default();
+        let f = fill("1", "t1", 1000);
+        assert!(!q.granted("a/b", "example.com", "t1", 1000));
+        q.grant(&f, 1000);
+        assert!(q.granted("a/b", "example.com", "t1", 1001));
+        // Only that agent, that item, that site, and only for a while.
+        assert!(!q.granted("a/b", "example.com", "t2", 1001));
+        assert!(!q.granted("a/c", "example.com", "t1", 1001));
+        assert!(!q.granted("a/b", "other.example.com", "t1", 1001));
+        assert!(!q.granted("a/b", "example.com", "t1", 1000 + GRANT_SECONDS));
     }
 
     #[test]

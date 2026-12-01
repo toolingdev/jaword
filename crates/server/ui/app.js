@@ -508,7 +508,12 @@ function secretPanel(d, reload) {
       m.notes && h("dt", {}, "Notes"), m.notes && h("dd", {}, m.notes),
       h("dt", {}, "Changed"), h("dd", {}, `${days === 0 ? "Today" : ageText(days) + " ago"}, by ${who(d.changed_by)}`),
       h("dt", {}, "Address"), h("dd", { class: "mono", title: "What agents and access rules use to refer to this item" }, d.path),
-      rotates(d) && h("dt", {}, "Rotation"), rotates(d) && h("dd", {}, drv)),
+      rotates(d) && h("dt", {}, "Rotation"), rotates(d) && h("dd", {}, drv),
+      m.agent_fill && h("dt", {}, "Agents"), m.agent_fill && h("dd", {}, `${m.agent_fill.agent || "Any agent"} may fill this on ${m.agent_fill.site} without asking. `,
+        isAdmin() && h("button", { class: "link", onclick: async () => {
+          const meta = Object.assign({}, m); delete meta.agent_fill;
+          try { await api("POST", "/v1/secrets/update", { path: d.path, meta }); toast("Removed. Agents must ask again"); reload(); } catch (e) { fail(e); }
+        } }, "Remove"))),
     h("div", { class: "row" },
       d.has_driver && h("button", { class: "btn go", onclick: () => confirm(`Rotate ${itemName(d)} on the live system now?`) && act("/v1/secrets/rotate", { path: d.path }, "Rotated") }, "Rotate now"),
       h("button", { class: "btn" + (d.has_driver ? "" : " primary"), onclick: () => changeDialog(d, reload) }, rotates(d) && d.kind !== "ssh_key" ? "Change password" : "Replace"),
@@ -655,7 +660,7 @@ function cardPanel(d, reload) {
       !gift && info.holder && h("dt", {}, "Name"), !gift && info.holder && h("dd", {}, info.holder),
       !gift && info.zip && h("dt", {}, "ZIP"), !gift && info.zip && h("dd", { class: "mono" }, info.zip),
       m.notes && h("dt", {}, "Notes"), m.notes && h("dd", {}, m.notes),
-      m.agent_fill && h("dt", {}, "Agents"), m.agent_fill && h("dd", {}, `May fill on ${m.agent_fill.site} up to ${usd(m.agent_fill.max_cents)} without asking`),
+      m.agent_fill && h("dt", {}, "Agents"), m.agent_fill && h("dd", {}, `${m.agent_fill.agent || "Any agent"} may fill on ${m.agent_fill.site} up to ${usd(m.agent_fill.max_cents)} without asking`),
       h("dt", {}, "Address"), h("dd", { class: "mono", title: "What agents and access rules use to refer to this item" }, d.path)),
     h("div", { class: "row" },
       gift && h("button", { class: "btn primary", onclick: () => ledgerDialog(d, -1, reload) }, "Record spending"),
@@ -699,7 +704,7 @@ function agentRuleDialog(d, done) {
       const cents = parseMoney(max.value);
       if (!/^[a-z0-9.-]+\.[a-z0-9-]+$/.test(host)) { err.textContent = "Write the site like example.com."; return; }
       if (!cents) { err.textContent = "Write the amount like 150.00."; return; }
-      save({ site: host, max_cents: cents });
+      save({ site: host, max_cents: cents, agent: rule.agent || "" });
     } },
       h("div", { class: "title" }, h("h3", {}, "Agents and " + itemName(d))),
       h("p", { class: "hint" }, "Without a rule, every time an agent wants this card filled you approve it in the browser extension. A rule lets it happen without asking, on one site, up to an amount."),
@@ -1771,12 +1776,25 @@ function importDialog(done) {
 const stateLamp = (s) => ({ active: "green", ok: "green", current: "green", pending: "amber", denied: "red", error: "red", failed: "red", revoked: "red", expired: "amber", rejected: "amber" })[s] || "";
 const stateCell = (s) => h("span", { class: "st" }, lamp(stateLamp(s)), s);
 
+// The one permission that can be switched on an existing agent token.
+function autofillToggle(t, load) {
+  const on = t.rules.some((r) => r.caps.includes("autofill"));
+  const box = h("input", { type: "checkbox", checked: on, "aria-label": "Fill without asking for " + t.name });
+  box.addEventListener("change", async () => {
+    const want = box.checked;
+    if (want && !confirm(`Let ${t.name} have logins, cards and details filled into web pages without asking you each time?\n\nIt still cannot read them from the vault. But an agent that also controls the browser could read a password off the page after it is filled, so do this only for agents you trust.`)) { box.checked = false; return; }
+    try { await api("POST", "/v1/tokens/autofill", { id: t.id, on: want }); toast(want ? `${t.name} may now fill without asking` : `${t.name} must ask every time`); load(); }
+    catch (e) { box.checked = !want; fail(e); }
+  });
+  return h("label", { class: "switch" }, box, h("span", {}, on ? "On" : "Off"));
+}
+
 async function viewTokens(main) {
   const body = h("tbody", {});
   main.replaceChildren(
     h("div", { class: "head" }, h("h2", { class: "grow" }, "Access tokens"), h("button", { class: "btn primary", onclick: () => tokenDialog(load) }, "New token")),
     h("div", { class: "tablewrap" }, h("table", { class: "plain" },
-      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Role"), h("th", {}, "Can do"), h("th", {}, "Last used"), h("th", {}, "Expires"), h("th", {}, "State"), h("th", {}))), body)));
+      h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Role"), h("th", {}, "Can do"), h("th", {}, "Last used"), h("th", {}, "Expires"), h("th", {}, "State"), h("th", { title: "Let this agent have items filled into web pages by your browser extension without you approving each time" }, "Fill without asking"), h("th", {}))), body)));
   async function load() {
     let rows;
     try { rows = await api("GET", "/v1/tokens"); } catch (e) { return fail(e); }
@@ -1788,6 +1806,7 @@ async function viewTokens(main) {
         h("td", {}, t.role === "admin" ? "Everything" : t.rules.length ? t.rules.map((r) => h("div", {}, h("b", {}, scopeLabel(r.path)), "  ", r.caps.map((c) => (CAPS[c] || [c])[0]).join(", "))) : "Nothing"),
         h("td", { class: "nw" }, fmt(t.last_used_at)), h("td", { class: "nw" }, t.expires_at ? fmt(t.expires_at) : "never"),
         h("td", {}, stateCell(st)),
+        h("td", { class: "nw" }, st === "active" && t.role === "agent" && autofillToggle(t, load)),
         h("td", {}, st === "active" && t.id !== state.me.id && h("button", { class: "link danger", onclick: async () => {
           if (!confirm(`Revoke the token ${t.name}? Anything using it stops working immediately.`)) return;
           try { await api("POST", "/v1/tokens/revoke", { id: t.id }); toast("Revoked"); load(); } catch (e) { fail(e); }
@@ -1808,6 +1827,7 @@ const CAPS = {
   delete: ["Delete and move", "Delete items, or move them to another folder."],
   write: ["Set passwords by hand", "Store a password of its own choosing, which it then knows. Needed for imports."],
   reveal: ["Read passwords", "See the actual passwords. Never available to agents."],
+  autofill: ["Fill without asking", "Have logins, cards and details typed into web pages by your browser extension with no approval each time. It still never sees them."],
 };
 const scopeLabel = (p) => (p === "**" ? "Everything" : p === "sys/update" ? "Vault updates" : p.endsWith("/**") ? folderLabel(p.slice(0, -3)) : p);
 const ALL = "\u0000all", CUSTOM = "\u0000custom";

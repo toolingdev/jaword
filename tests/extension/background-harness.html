@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>jaword extension: background harness</title>
+<style>body{font:14px/1.5 ui-monospace,Menlo,monospace;background:#080d18;color:#e2e9f4;padding:20px}.pass{color:#35d07f}.fail{color:#ff5252}</style></head>
+<body>
+<h1>jaword extension: background harness</h1>
+<pre id="out">running</pre>
+<script>
+// Runs the real background worker in a page, with a stand-in extension API
+// and a vault that hands out three requests: one the vault says needs no
+// approval on the right site, one on the wrong site, and one that must wait.
+(() => {
+const mem = { local: { vault: "https://vault.example.net" }, session: { token: "jw_test", exp: Date.now() / 1000 + 3600 } };
+const area = (n) => ({ get: async (keys) => { const o = {}; for (const k of [].concat(keys)) if (k in mem[n]) o[k] = mem[n][k]; return o; }, set: async (v) => Object.assign(mem[n], v), remove: async (keys) => { for (const k of [].concat(keys)) delete mem[n][k]; } });
+const noop = { addListener: (fn) => { noop.fns.push(fn); }, fns: [] };
+window.H = { calls: [], badge: null, errors: [], round: 0 };
+window.addEventListener("error", (e) => H.errors.push(e.message));
+window.addEventListener("unhandledrejection", (e) => H.errors.push(String(e.reason && e.reason.message || e.reason)));
+window.chrome = {
+  storage: { local: area("local"), session: area("session") },
+  permissions: { contains: async () => true },
+  tabs: { query: async () => [{ id: 7, url: "https://signin.example.com/start" }] },
+  scripting: { executeScript: async (o) => { H.calls.push(o.files ? "inject" : "fill tab " + o.target.tabId); return [{ result: o.files ? null : { filled: ["username"], fields: 1 } }]; } },
+  action: { setBadgeText: (o) => { H.badge = o.text; }, setBadgeBackgroundColor: () => {} },
+  alarms: { create: () => {}, onAlarm: noop },
+  runtime: { onInstalled: noop, onStartup: noop, onMessage: { addListener: (fn) => { H.wake = fn; } } },
+};
+const item = (path) => ({ path, kind: "password", meta: { title: path, username: "quietfalcon482", url: "https://example.com" } });
+window.fetch = async (url, opts) => {
+  const u = new URL(url), path = u.pathname, method = opts.method || "GET";
+  const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
+  if (path === "/v1/fill/pending") {
+    H.round += 1;
+    if (H.round === 1) return reply(200, [
+      { id: "auto-ok", path: "a/one", site: "example.com", auto: true },
+      { id: "auto-wrong-site", path: "a/two", site: "other.example.net", auto: true },
+      { id: "needs-click", path: "a/three", site: "example.com", auto: false }]);
+    if (H.round === 2) return reply(200, [{ id: "auto-wrong-site", path: "a/two", site: "other.example.net", auto: true }, { id: "needs-click", path: "a/three", site: "example.com", auto: false }]);
+    // Then the session ends, which stops the listener.
+    return reply(401, { error: "unauthorized", message: "missing or invalid credentials" });
+  }
+  H.calls.push(method + " " + path + (u.search.includes("path=") ? " " + decodeURIComponent(u.search.split("path=")[1]) : "") + (opts.body && path.endsWith("resolve") ? " " + JSON.parse(opts.body).id + " " + JSON.parse(opts.body).outcome : ""));
+  if (path === "/v1/secrets/get") return reply(200, item(u.searchParams.get("path")));
+  if (path === "/v1/secrets/reveal") return reply(200, { value: "test-value" });
+  return reply(200, { ok: true });
+};
+})();
+</script>
+<script>document.write('<script src="../../extension/shared.js?' + Date.now() + '"><\/script><script src="../../extension/background.js?' + Date.now() + '"><\/script>');</script>
+<script>
+// Start it the way the browser would, then check what it did.
+H.wake({ wake: true });
+setTimeout(() => {
+  const want = ["GET /v1/secrets/get a/one", "POST /v1/secrets/reveal", "inject", "fill tab 7", "POST /v1/fill/resolve auto-ok filled"];
+  const checks = [
+    ["the pre-approved request on the right site is filled and reported", JSON.stringify(H.calls) === JSON.stringify(want)],
+    ["the pre-approved request for another site is left for the owner (nothing revealed)", !H.calls.some((c) => c.includes("a/two"))],
+    ["the request that needs a click is never filled", !H.calls.some((c) => c.includes("a/three") || c.includes("needs-click"))],
+    ["a missed request is not retried on the next round", H.calls.filter((c) => c.includes("reveal")).length === 1],
+    ["the listener stops and clears the badge when the session ends", H.round === 3 && H.badge === ""],
+    ["no script errors", H.errors.length === 0],
+  ];
+  const failed = checks.filter(([, ok]) => !ok).length;
+  const out = document.getElementById("out");
+  out.textContent = checks.map(([n, ok]) => (ok ? "PASS  " : "FAIL  ") + n).join("\n") + `\n\n${checks.length} checks, ${checks.length - failed} passed, ${failed} failed` + (failed ? "\n\ncalls: " + JSON.stringify(H.calls) + "\nrounds: " + H.round + " badge: " + JSON.stringify(H.badge) + "\nerrors: " + JSON.stringify(H.errors) : "");
+  out.className = failed ? "fail" : "pass";
+  document.title = failed ? "FAIL" : "PASS";
+}, 7500);
+</script>
+</body>
+</html>

@@ -335,15 +335,33 @@ told only how it ended. Requests last two minutes, the extension refuses when
 the open tab is not the site the agent named, and every request and outcome
 is in the audit log.
 
-An admin can give one card a standing rule, "agents may fill this on
-example.com up to $150 without asking". It applies only on that site, only
-once you have allowed the extension there, and only when that site is the tab
-in front of you. The amount is the agent's own statement: the vault cannot
-read the total on a page, so treat the rule as a convenience for agents you
-trust, not as a spending limit.
+Who has to ask, and who does not:
 
-The extension has two test pages; serve the repository over a local web
-server and open them. `tests/extension/test.html` checks the fill logic on
+- **An agent with the `autofill` permission** gets logins, cards, gift cards
+  and details filled at once, with no prompt. An admin switches it on per
+  agent token on the Tokens page ("Fill without asking"); it follows the
+  token's folders. A login still goes only to the site it was saved for; on
+  any other site the owner is asked.
+- **Every other agent** waits for approval. Ticking "Always allow" while
+  approving keeps that agent, item and site as a standing rule on the item
+  (for a card, up to the amount in that request).
+- **One approval covers the rest of the same sign-in** for ten minutes, so a
+  site that asks for the username and then the password is one decision.
+- **A person's details** fill without a prompt: the agent can read them
+  anyway.
+
+Filling without a click needs the extension to have standing access to the
+site ("Allow on all sites" in the popup, or per site when you tick "Always
+allow"), and the site must be the tab in front of you.
+
+Two limits to know. The value never comes back from the vault, but an agent
+that also drives the browser can read a password off the page once it is
+filled, so give `autofill` only to agents you trust. And a card amount is the
+agent's own statement: the vault cannot read the total on a page.
+
+The extension has three test pages; serve the repository over a local web
+server and open them. `tests/extension/background-harness.html` runs the real
+background worker against canned requests. `tests/extension/test.html` checks the fill logic on
 sample forms. `tests/extension/popup-harness.html` runs the real popup with a
 stand-in for the browser's extension API, which catches scripts that fail to
 load and screens that fail to draw.
