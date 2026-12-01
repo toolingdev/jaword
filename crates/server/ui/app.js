@@ -117,6 +117,8 @@ const slug = (t) => t.toLowerCase().normalize("NFKD").replace(/[^a-z0-9._-]+/g, 
 const itemName = (s) => s.meta.title || pretty(leafOf(s.path));
 
 function logout() {
+  // End a passphrase session on the server too; an access token is left alone.
+  if (state.token) api("POST", "/v1/logout", {}).catch(() => {});
   state.token = null; state.me = null; state.selected = null; state.secrets = [];
   try { sessionStorage.removeItem("jaword.token"); } catch (_) { /* ignore */ }
   boot();
@@ -182,22 +184,31 @@ async function boot() {
     return gate("sealed", "Not set up yet", "Create the vault from a terminal on its host, so the recovery key never passes through a browser.",
       h("p", {}, h("code", {}, "jaword init")), h("button", { class: "btn", onclick: boot }, "Check again"));
   }
-  if (st.sealed) {
-    return gate("sealed", "Sealed", "Nothing can be read until the passphrase or recovery key is entered.",
-      gateForm("Passphrase", "", "Unseal", async (v) => { await api("POST", "/v1/sys/unseal", { credential: v }); runGreen(boot); }));
-  }
   if (state.token) {
     try { state.me = await api("GET", "/v1/whoami"); armIdle(); return shell(); }
     catch (e) { state.token = null; try { sessionStorage.removeItem("jaword.token"); } catch (_) { /* ignore */ } }
   }
-  gate("ready", "jaword", "Paste your access token. It stays in this tab and is gone when you close it.",
-    gateForm("Access token", "jw_…", "Open vault", async (v) => {
-      state.token = v.trim();
-      try { state.me = await api("GET", "/v1/whoami"); }
-      catch (e) { state.token = null; throw e; }
-      try { sessionStorage.setItem("jaword.token", state.token); } catch (_) { /* ignore */ }
-      armIdle(); runGreen(shell);
-    }));
+  const enter = async (token) => {
+    state.token = token;
+    try { state.me = await api("GET", "/v1/whoami"); }
+    catch (e) { state.token = null; throw e; }
+    try { sessionStorage.setItem("jaword.token", state.token); } catch (_) { /* ignore */ }
+    armIdle(); runGreen(shell);
+  };
+  // The owner signs in with the passphrase alone; it also unseals. Access
+  // tokens are for agents, scripts and people given limited access.
+  const byPassphrase = () => gate(st.sealed ? "sealed" : "ready", st.sealed ? "Sealed" : "jaword",
+    st.sealed ? "Nothing can be read until the passphrase or recovery key is entered." : "Enter your passphrase to open the vault.",
+    gateForm("Passphrase", "", st.sealed ? "Unseal and open" : "Open vault", async (v) => {
+      const r = await api("POST", "/v1/sys/login", { credential: v });
+      st.sealed = false;
+      await enter(r.token);
+    }),
+    !st.sealed && h("button", { class: "link", onclick: byToken }, "Use an access token instead"));
+  const byToken = () => gate("ready", "jaword", "Paste your access token. It stays in this tab and is gone when you close it.",
+    gateForm("Access token", "jw_…", "Open vault", (v) => enter(v.trim())),
+    h("button", { class: "link", onclick: byPassphrase }, "Use the passphrase instead"));
+  byPassphrase();
 }
 
 // ------------------------------------------------------------------ shell
@@ -216,7 +227,7 @@ function shell() {
       h("button", { class: "cmd", onclick: palette, "aria-label": "Find an item or run a command" }, h("span", { class: "grow" }, "Find an item or run a command"), h("kbd", {}, MAC ? "⌘K" : "Ctrl K")),
       h("div", { class: "who" },
         h("span", { class: "state" }, lamp("green"), h("span", {}, "Unsealed")),
-        h("span", { class: "name", title: state.me.role }, state.me.name),
+        h("span", { class: "name", title: state.me.role }, state.me.name === "session" ? "owner" : state.me.name),
         h("button", { class: "link", onclick: logout }, "Sign out"),
         isAdmin() && h("button", { class: "link danger", onclick: sealVault }, "Seal"))),
     main);
@@ -566,32 +577,36 @@ function gaugeCell(s) {
 
 function cardPanel(d, reload) {
   const gift = isGift(d), m = d.meta, info = (gift ? m.gift : m.card) || {};
-  const codeName = gift ? "PIN" : "security code";
+  // Sealed extras shown under the number: a gift card can carry both.
+  const codes = (gift ? [["cvv", "Security code"], ["pin", "PIN"]] : [["cvv", "Security code"]]).map(([key, label]) => {
+    const val = h("div", { class: "val" }, "•••");
+    const btn = iconButton("copy", "Copy " + label.toLowerCase(), () => copy(btn, key, label + " copied. Clipboard clears in 30 seconds"));
+    return { key, val, plate: h("div", { class: "plate sub" }, h("span", { class: "lbl" }, label), val, h("div", { class: "tools" }, btn)) };
+  });
+  const codeName = gift ? "codes" : "security code";
   const numMask = "•••• •••• " + (info.last4 || "••••");
   const num = h("div", { class: "val" }, numMask);
-  const code = h("div", { class: "val" }, "•••");
   const note = h("div", { class: "hint under" });
   let shown = false, hideTimer, tick;
   async function fetchCard(version) {
     const raw = (await api("POST", "/v1/secrets/reveal", { path: d.path, version: version || null })).value;
-    try { const v = JSON.parse(raw); return { number: String(v.number || ""), code: String(v.cvv || v.pin || "") }; } catch (_) { return { number: raw, code: "" }; }
+    try { const v = JSON.parse(raw); return { number: String(v.number || ""), cvv: String(v.cvv || ""), pin: String(v.pin || "") }; } catch (_) { return { number: raw, cvv: "", pin: "" }; }
   }
   const eye = iconButton("eyeClosed", "Show card number and " + codeName, () => (shown ? hide() : reveal()));
   const copyNum = iconButton("copy", "Copy card number", () => copy(copyNum, "number", "Card number copied. Clipboard clears in 30 seconds"));
-  const copyCode = iconButton("copy", "Copy " + codeName, () => copy(copyCode, "code", `${gift ? "PIN" : "Security code"} copied. Clipboard clears in 30 seconds`));
   const numPlate = h("div", { class: "plate" }, num, h("div", { class: "tools" }, eye, copyNum));
-  const codePlate = h("div", { class: "plate sub" }, h("span", { class: "lbl" }, gift ? "PIN" : "Security code"), code, h("div", { class: "tools" }, copyCode));
   function hide() {
     clearTimeout(hideTimer); clearInterval(tick); shown = false;
-    num.textContent = numMask; code.textContent = "•••";
-    numPlate.className = "plate"; codePlate.className = "plate sub"; note.textContent = ""; eye.setIcon("eyeClosed", "Show card number and " + codeName);
+    num.textContent = numMask;
+    codes.forEach((c) => { c.val.textContent = "•••"; c.plate.className = "plate sub"; });
+    numPlate.className = "plate"; note.textContent = ""; eye.setIcon("eyeClosed", "Show card number and " + codeName);
   }
   async function reveal(version) {
     try {
       const v = await fetchCard(version);
-      paint(num, gift ? v.number : groupDigits(v.number));
-      if (v.code) paint(code, v.code); else code.textContent = "none saved";
-      shown = true; numPlate.className = "plate shown"; codePlate.className = "plate sub shown"; eye.setIcon("eyeOpen", "Hide card number and " + codeName);
+      paint(num, /^\d+$/.test(v.number) ? groupDigits(v.number) : v.number);
+      codes.forEach((c) => { if (v[c.key]) paint(c.val, v[c.key]); else c.val.textContent = "none saved"; c.plate.className = "plate sub shown"; });
+      shown = true; numPlate.className = "plate shown"; eye.setIcon("eyeOpen", "Hide card number and " + codeName);
       let left = REVEAL_SECONDS;
       const label = version ? `v${version}, hides in ` : "Hides in ";
       note.textContent = `${label}${left}s`;
@@ -621,11 +636,12 @@ function cardPanel(d, reload) {
     h("div", { class: "top" },
       h("div", { class: "grow" }, h("h3", {}, m.title || pretty(leafOf(d.path))), h("div", { class: "where" }, folderLabel(folderOf(d.path)))),
       h("div", { class: "status" }, lamp(grade), statusText)),
-    numPlate, codePlate, note,
+    numPlate, codes.map((c) => c.plate), note,
     h("dl", { class: "kv" },
       !gift && h("dt", {}, "Card"), !gift && h("dd", {}, cardSummary(d)),
       gift && info.merchant && h("dt", {}, "Store"), gift && info.merchant && h("dd", {}, info.merchant),
       gift && h("dt", {}, "Balance"), gift && h("dd", {}, `${usd(left)} of ${usd(loaded)}`),
+      gift && expiryText(info) && h("dt", {}, "Expires"), gift && expiryText(info) && h("dd", { class: monthsLeft(info) < 0 ? "bad" : null }, expiryText(info) + (monthsLeft(info) < 0 ? ", expired" : "")),
       !gift && info.holder && h("dt", {}, "Name"), !gift && info.holder && h("dd", {}, info.holder),
       !gift && info.zip && h("dt", {}, "ZIP"), !gift && info.zip && h("dd", { class: "mono" }, info.zip),
       m.notes && h("dt", {}, "Notes"), m.notes && h("dd", {}, m.notes),
@@ -663,7 +679,8 @@ function cardDialog(kind, existing, done, opts) {
   const f = {
     title: text({ class: "big", placeholder: gift ? "Name, like Bookshop gift card" : "Name, like Everyday Visa", value: m.title || "", maxlength: "200", required: !existing, autofocus: withDetails, "aria-label": "Name" }),
     number: text({ class: "mono", placeholder: gift ? "Gift card number" : "Card number", inputmode: gift ? "text" : "numeric", maxlength: "80", autofocus: !withDetails, "aria-label": gift ? "Gift card number" : "Card number" }),
-    code: text({ class: "mono", placeholder: gift ? "PIN, if it has one" : "Security code", inputmode: gift ? "text" : "numeric", maxlength: gift ? "32" : "4", "aria-label": gift ? "PIN" : "Security code" }),
+    code: text({ class: "mono", placeholder: "Security code", inputmode: "numeric", maxlength: "4", "aria-label": "Security code" }),
+    pin: text({ class: "mono", placeholder: "PIN", maxlength: "32", "aria-label": "PIN" }),
     exp: text({ class: "mono", placeholder: "Expires MM/YY", inputmode: "numeric", maxlength: "7", value: existing && !o.replace ? expiryText(info) : "", "aria-label": "Expiry date, month and year" }),
     holder: text({ placeholder: "Name on the card", value: info.holder || "", maxlength: "100", "aria-label": "Name on the card" }),
     zip: text({ placeholder: "Billing ZIP", value: info.zip || "", maxlength: "16", "aria-label": "Billing ZIP or postcode" }),
@@ -694,16 +711,16 @@ function cardDialog(kind, existing, done, opts) {
       e.preventDefault(); err.textContent = "";
       const meta = Object.assign({}, m, { title: withDetails ? f.title.value.trim() : m.title, notes: withDetails ? f.notes.value : m.notes });
       delete meta.policy;
+      const exp = f.exp.value.trim() ? parseExpiry(f.exp.value) : { month: 0, year: 0 };
+      if (!exp) { err.textContent = "Write the expiry like 08/29."; return; }
+      // Replacing with the expiry left blank keeps the one already saved.
+      const keepExp = o.replace && !f.exp.value.trim();
       if (gift) {
         const start = f.balance.value.trim() ? parseMoney(f.balance.value) : 0;
         if (withDetails && start === null) { err.textContent = "Write the balance like 50.00."; return; }
-        meta.gift = Object.assign({}, info, withDetails ? { merchant: f.merchant.value.trim(), initial_cents: start } : {});
+        meta.gift = Object.assign({}, info, keepExp ? {} : { exp_month: exp.month, exp_year: exp.year }, withDetails ? { merchant: f.merchant.value.trim(), initial_cents: start } : {});
         delete meta.card;
       } else {
-        const exp = f.exp.value.trim() ? parseExpiry(f.exp.value) : { month: 0, year: 0 };
-        if (!exp) { err.textContent = "Write the expiry like 08/29."; return; }
-        // Replacing with the expiry left blank keeps the one already saved.
-        const keepExp = o.replace && !f.exp.value.trim();
         meta.card = Object.assign({}, info, keepExp ? {} : { exp_month: exp.month, exp_year: exp.year }, withDetails ? { holder: f.holder.value.trim(), zip: f.zip.value.trim() } : {});
         delete meta.gift;
       }
@@ -711,8 +728,10 @@ function cardDialog(kind, existing, done, opts) {
       if (withNumber) {
         const n = cleanNumber(), c = f.code.value.trim();
         if (gift ? !/^[A-Za-z0-9-]{4,64}$/.test(n) : !/^\d{12,19}$/.test(n)) { err.textContent = gift ? "Enter the gift card number: letters, digits and dashes." : "Enter the card number: 12 to 19 digits."; return; }
-        if (!gift && c && !/^\d{3,4}$/.test(c)) { err.textContent = "The security code is 3 or 4 digits."; return; }
-        body.value = JSON.stringify(gift ? { number: n, pin: c } : { number: n, cvv: c });
+        if (c && !/^\d{3,4}$/.test(c)) { err.textContent = "The security code is 3 or 4 digits."; return; }
+        const pin = f.pin.value.trim();
+        if (gift && /\s/.test(pin)) { err.textContent = "The PIN cannot contain spaces."; return; }
+        body.value = JSON.stringify(gift ? { number: n, cvv: c, pin } : { number: n, cvv: c });
       }
       try {
         if (!existing && !folder.valid()) { err.textContent = "Give the new folder a name."; return; }
@@ -728,19 +747,21 @@ function cardDialog(kind, existing, done, opts) {
       }
     } },
       h("div", { class: "title" }, h("h3", {}, o.replace ? (gift ? "New number for " : "New card for ") + itemName(existing) : existing ? "Edit " + (gift ? "gift card" : "card") : gift ? "New gift card" : "New card"), !existing && where),
+      !existing && h("div", { class: "two lead" }, h("div", {}, h("label", {}, "What is it?"), kindSel), h("div", {}, h("label", {}, "Where does it go?"), folder.el)),
       withDetails && f.title,
       withNumber && h("div", { class: "stack" }, f.number),
-      withNumber && !gift && h("div", { class: "two gap" }, f.exp, f.code),
-      withNumber && gift && h("div", { class: "two gap" }, f.code, withDetails ? f.balance : h("span", {})),
+      withNumber && h("div", { class: "two gap" }, f.exp, f.code),
+      withNumber && gift && h("div", { class: "two gap" }, f.pin, withDetails ? f.balance : h("span", {})),
       !withNumber && !gift && h("div", { class: "two gap" }, f.exp, f.zip),
       !withNumber && gift && h("div", { class: "two gap" }, f.merchant, f.balance),
+      !withNumber && gift && h("div", { class: "two gap" }, f.exp, h("span", {})),
       withNumber && withDetails && !gift && h("div", { class: "two gap" }, f.holder, f.zip),
       withNumber && withDetails && gift && h("div", { class: "stack" }, f.merchant),
       !withNumber && !gift && h("div", { class: "stack" }, f.holder),
-      !existing && h("div", { class: "two gap" }, h("div", {}, h("label", {}, "Folder"), folder.el), h("div", {}, h("label", {}, "Kind"), kindSel)),
       withDetails && h("div", { class: "stack" }, f.notes),
       warn,
-      o.replace && h("p", { class: "hint" }, gift ? "The balance and spending history stay. The current number moves to this card's history." : "Leave the expiry blank to keep the one saved. The current number moves to this card's history."),
+      gift && withNumber && h("p", { class: "hint" }, "Fill in only what the card has. Store cards usually have a number and a PIN; prepaid Visa or Mastercard gift cards have an expiry and a security code."),
+      o.replace && h("p", { class: "hint" }, gift ? "Leave the expiry blank to keep the one saved. The balance and spending history stay. The current number moves to this card's history." : "Leave the expiry blank to keep the one saved. The current number moves to this card's history."),
       err,
       h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, existing ? "Save changes" : "Add to vault"),
         h("button", { class: "btn ghost", type: "button", onclick: () => dlg.close() }, "Cancel"),
@@ -927,13 +948,13 @@ function personDialog(existing, done, opts) {
       }
     } },
       h("div", { class: "title" }, h("h3", {}, existing ? "Edit " + itemName(existing) : "New person or address"), !existing && where),
+      !existing && h("div", { class: "two lead" }, h("div", {}, h("label", {}, "What is it?"), kindSel), h("div", {}, h("label", {}, "Where does it go?"), folder.el)),
       f.title,
       h("div", { class: "two gap" }, f.full_name, f.company),
       h("div", { class: "two gap" }, f.email, f.phone),
       h("div", { class: "stack" }, f.line1, f.line2),
       h("div", { class: "three gap" }, f.city, f.region, f.postal),
       h("div", { class: "two gap" }, f.country, f.birthday),
-      !existing && h("div", { class: "two gap" }, h("div", {}, h("label", {}, "Folder"), folder.el), h("div", {}, h("label", {}, "Kind"), kindSel)),
       h("div", { class: "stack" }, f.notes),
       h("p", { class: "hint" }, "Fill in only what you want kept. Passport, license and ID numbers go in Private numbers, where they stay sealed."),
       err,
@@ -1206,10 +1227,10 @@ function secretDialog(existing, done) {
       }
     } },
       h("div", { class: "title" }, h("h3", {}, existing ? "Edit item" : "New item"), !existing && where),
+      !existing && h("div", { class: "two lead" }, h("div", {}, h("label", {}, "What is it?"), f.kind), h("div", {}, h("label", {}, "Where does it go?"), folder.el)),
       f.title,
       genRow, contentRow,
       h("div", { class: "two gap" }, h("div", { class: "withbtn" }, f.username, nameBtn), f.url),
-      !existing && h("div", { class: "two" }, h("div", {}, h("label", {}, "Folder"), folder.el), h("div", {}, h("label", {}, "Kind"), f.kind)),
       h("div", { class: "stack" }, f.tags, f.notes),
       err,
       h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, existing ? "Save changes" : "Add to vault"),

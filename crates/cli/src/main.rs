@@ -361,6 +361,9 @@ enum GiftCmd {
         /// Money on the card today, e.g. 50 or 37.20
         #[arg(long, default_value = "0")]
         balance: String,
+        /// Expiry as MM/YY or MM/YYYY, if the card has one
+        #[arg(long)]
+        exp: Option<String>,
         #[arg(long, default_value = "")]
         notes: String,
     },
@@ -937,13 +940,15 @@ fn main() {
             }
         },
         Cmd::Gift { cmd } => match cmd {
-            GiftCmd::New { path, title, merchant, balance, notes } => {
+            GiftCmd::New { path, title, merchant, balance, exp, notes } => {
+                let (exp_month, exp_year) = exp.as_deref().map(parse_expiry).unwrap_or((0, 0));
                 let initial = if balance.trim() == "0" { 0 } else { parse_money(&balance) };
                 let number = Zeroizing::new(prompt_secret("Gift card number: ").replace(' ', ""));
+                let cvv = Zeroizing::new(prompt_secret("Security code (Enter to skip): ").trim().to_string());
                 let pin = Zeroizing::new(prompt_secret("PIN (Enter to skip): ").trim().to_string());
-                let value = Zeroizing::new(json!({"number": number.as_str(), "pin": pin.as_str()}).to_string());
+                let value = Zeroizing::new(json!({"number": number.as_str(), "cvv": cvv.as_str(), "pin": pin.as_str()}).to_string());
                 let body = json!({"path": path, "kind": "gift_card", "value": value.as_str(), "meta": {
-                    "title": title, "notes": notes, "gift": {"merchant": merchant, "initial_cents": initial}}});
+                    "title": title, "notes": notes, "gift": {"merchant": merchant, "initial_cents": initial, "exp_month": exp_month, "exp_year": exp_year}}});
                 let v = check(c.post("/v1/secrets/create", &body));
                 println!("saved {}: {}", s(&v["path"]), card_label(&v));
             }

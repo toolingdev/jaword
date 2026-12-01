@@ -411,6 +411,32 @@ async fn unseal(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Jso
     }
 }
 
+/// Passphrase sign-in for the owner: unseals if needed and returns a
+/// short-lived admin session token. Throttled like unseal.
+async fn login(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<UnsealReq>) -> Res {
+    let ip = client_ip(addr.ip(), &h);
+    if app.blocked(ip) {
+        return Err(VErr::RateLimited(60).into());
+    }
+    let a2 = app.clone();
+    match blocking(move || a2.vault.login(&r.credential)).await {
+        Ok((token, expires_at)) => Ok(Json(json!({"token": token.as_str(), "expires_at": expires_at}))),
+        Err(e) => {
+            if matches!(e.0, VErr::Unauthorized) {
+                app.note_failure(ip);
+                tracing::warn!("failed sign-in attempt from {ip}");
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn logout(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap) -> Res {
+    let a = actor(&app, &h, addr.ip())?;
+    app.vault.end_session(&a)?;
+    ok(json!({"ok": true}))
+}
+
 async fn seal(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap) -> Res {
     let a = actor(&app, &h, addr.ip())?;
     app.vault.seal(&a)?;
@@ -668,6 +694,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/sys/init", post(init))
         .route("/v1/sys/unseal", post(unseal))
         .route("/v1/sys/seal", post(seal))
+        .route("/v1/sys/login", post(login))
+        .route("/v1/logout", post(logout))
         .route("/v1/sys/passphrase", post(passphrase))
         .route("/v1/sys/update", get(update_status).post(update_request))
         .route("/v1/whoami", get(whoami))

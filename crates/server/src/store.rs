@@ -29,6 +29,9 @@ use crate::people::{self, PersonInfo};
 
 pub const MAX_VALUE: usize = 16 * 1024;
 pub const MIN_PASSPHRASE: usize = 14;
+/// Name of the tokens minted by a passphrase sign-in, and how long they last.
+pub const SESSION_NAME: &str = "session";
+pub const SESSION_SECONDS: i64 = 12 * 3600;
 const KINDS: &[&str] = &["password", "api_key", "ssh_key", "config", "note", cards::CARD, cards::GIFT_CARD, people::IDENTITY];
 
 #[derive(Debug)]
@@ -582,6 +585,81 @@ impl Vault {
     /// costs a fixed delay on top of Argon2. There is deliberately no
     /// escalating lockout: that would let anyone who can reach the port keep
     /// the owner locked out of their own vault.
+    /// Recover the master key from the passphrase or the recovery key.
+    fn open_master(&self, rec: &SealRecord, credential: &str) -> R<Key> {
+        if let Some(hexkey) = credential.strip_prefix("jwr_") {
+            let raw = Zeroizing::new(hex::decode(hexkey).map_err(|_| VErr::Unauthorized)?);
+            let rkek = Key::from_slice(&raw).map_err(|_| VErr::Unauthorized)?.subkey("recovery-kek");
+            let blob = hex::decode(&rec.mk_recovery).map_err(|_| VErr::Internal("seal record".into()))?;
+            crypto::unwrap_key(&rkek, b"jaword:v1:mk:recovery", &blob).map_err(|_| VErr::Unauthorized)
+        } else {
+            rec.kdf.validate(&self.kdf_min).map_err(|_| VErr::Internal("seal record KDF parameters rejected".into()))?;
+            let salt = hex::decode(&rec.salt).map_err(|_| VErr::Internal("seal record".into()))?;
+            let kek = crypto::derive_passphrase_key(credential.as_bytes(), &salt, &rec.kdf)?;
+            let blob = hex::decode(&rec.mk_pass).map_err(|_| VErr::Internal("seal record".into()))?;
+            crypto::unwrap_key(&kek, b"jaword:v1:mk:pass", &blob).map_err(|_| VErr::Unauthorized)
+        }
+    }
+
+    /// Sign the owner in with the passphrase (or recovery key) alone: unseal
+    /// if needed, then hand back a short-lived admin session token. Whoever
+    /// knows the passphrase can already decrypt everything, so asking for a
+    /// second secret on top added a step without adding protection.
+    ///
+    /// Guessing is throttled exactly like unseal: one attempt at a time, a
+    /// fixed delay on failure, and the memory-hard KDF on every try.
+    pub fn login(&self, credential: &str) -> R<(Zeroizing<String>, i64)> {
+        let rec = self.seal_record()?.ok_or(VErr::NotInitialized)?;
+        let _th = match self.throttle.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(VErr::RateLimited(2)),
+        };
+        let mk = match self.open_master(&rec, credential) {
+            Ok(mk) => mk,
+            Err(e) => {
+                std::thread::sleep(Duration::from_millis(self.fail_delay_ms));
+                if let Some(k) = self.keys.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    let _ = audit_tx(&self.db(), k, "system", "sys.login", "", "denied", "wrong passphrase");
+                }
+                return Err(e);
+            }
+        };
+        let keys = Keys::from_master(&mk);
+        let mut held = self.keys.write().unwrap_or_else(|p| p.into_inner());
+        if held.is_none() {
+            audit_tx(&self.db(), &keys, "system", "sys.unseal", "", "ok", "")?;
+            *held = Some(keys);
+        }
+        let k = held.as_ref().expect("just set");
+        let (id, token, mac) = new_token(k)?;
+        let exp = now() + SESSION_SECONDS;
+        let db = self.db();
+        // Sessions that have run out are of no use to anyone; do not let them pile up.
+        db.execute("DELETE FROM tokens WHERE name=?1 AND expires_at IS NOT NULL AND expires_at < ?2", params![SESSION_NAME, now()])?;
+        db.execute(
+            "INSERT INTO tokens (id,name,mac,role,rules,created_at,expires_at) VALUES (?1,?2,?3,'admin','[]',?4,?5)",
+            params![id, SESSION_NAME, mac.to_vec(), now(), exp],
+        )?;
+        reseal_token_row(&db, k, &id)?;
+        audit_tx(&db, k, &format!("{SESSION_NAME}:{id}"), "sys.login", "", "ok", "")?;
+        Ok((token, exp))
+    }
+
+    /// End a passphrase session early (sign out). Other tokens are left alone:
+    /// those are revoked on purpose from the Tokens page.
+    pub fn end_session(&self, a: &Actor) -> R<()> {
+        if a.name != SESSION_NAME {
+            return Ok(());
+        }
+        self.with_keys(|k| {
+            let db = self.db();
+            db.execute("UPDATE tokens SET revoked_at=?1 WHERE id=?2 AND name=?3", params![now(), a.token_id, SESSION_NAME])?;
+            reseal_token_row(&db, k, &a.token_id)
+        })?;
+        self.log(&a.label(), "sys.logout", "", "ok", "")
+    }
+
     pub fn unseal(&self, credential: &str) -> R<()> {
         let rec = self.seal_record()?.ok_or(VErr::NotInitialized)?;
         if self.keys.read().unwrap_or_else(|p| p.into_inner()).is_some() {
@@ -592,21 +670,7 @@ impl Vault {
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => return Err(VErr::RateLimited(2)),
         };
-        let attempt = || -> R<Key> {
-            if let Some(hexkey) = credential.strip_prefix("jwr_") {
-                let raw = Zeroizing::new(hex::decode(hexkey).map_err(|_| VErr::Unauthorized)?);
-                let rkek = Key::from_slice(&raw).map_err(|_| VErr::Unauthorized)?.subkey("recovery-kek");
-                let blob = hex::decode(&rec.mk_recovery).map_err(|_| VErr::Internal("seal record".into()))?;
-                crypto::unwrap_key(&rkek, b"jaword:v1:mk:recovery", &blob).map_err(|_| VErr::Unauthorized)
-            } else {
-                rec.kdf.validate(&self.kdf_min).map_err(|_| VErr::Internal("seal record KDF parameters rejected".into()))?;
-                let salt = hex::decode(&rec.salt).map_err(|_| VErr::Internal("seal record".into()))?;
-                let kek = crypto::derive_passphrase_key(credential.as_bytes(), &salt, &rec.kdf)?;
-                let blob = hex::decode(&rec.mk_pass).map_err(|_| VErr::Internal("seal record".into()))?;
-                crypto::unwrap_key(&kek, b"jaword:v1:mk:pass", &blob).map_err(|_| VErr::Unauthorized)
-            }
-        };
-        match attempt() {
+        match self.open_master(&rec, credential) {
             Ok(mk) => {
                 let keys = Keys::from_master(&mk);
                 audit_tx(&self.db(), &keys, "system", "sys.unseal", "", "ok", "")?;
@@ -838,6 +902,9 @@ impl Vault {
                 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             {
                 return bad("token name must be 1-64 chars of [A-Za-z0-9._-]");
+            }
+            if name == SESSION_NAME {
+                return bad("`session` is reserved for passphrase sign-ins; choose another name");
             }
             access::validate_rules(role, &rules).map_err(|m| VErr::BadRequest(m.into()))?;
             if matches!(ttl_days, Some(d) if d == 0 || d > 3650) {
@@ -1968,6 +2035,43 @@ mod tests {
         let stray = Meta { person: Some(PersonInfo::default()), ..Default::default() };
         assert!(v.create(&root, "infra/pw2", "password", stray, None, None).unwrap().meta.person.is_none());
         assert!(!serde_json::to_string(&Meta::default()).unwrap().contains("person"));
+    }
+
+    #[test]
+    fn passphrase_sign_in() {
+        let (v, root, out) = vault();
+        // Unsealed: the passphrase alone yields a working admin session.
+        let (tok, exp) = v.login(PASS).unwrap();
+        assert!(exp > now() + SESSION_SECONDS - 5);
+        let me = v.authenticate(&tok).unwrap();
+        assert!(matches!(me.role, Role::Admin) && me.name == SESSION_NAME);
+        v.create(&me, "infra/x", "password", Meta::default(), None, None).unwrap();
+        assert!(matches!(v.login("wrong passphrase!!"), Err(VErr::Unauthorized)));
+        assert!(matches!(v.login(""), Err(VErr::Unauthorized)));
+
+        // Sign out kills that session and nothing else.
+        v.end_session(&me).unwrap();
+        assert!(matches!(v.authenticate(&tok), Err(VErr::Unauthorized)));
+        v.end_session(&root).unwrap();
+        assert!(v.authenticate(&out.root_token).is_ok());
+
+        // Sealed: sign-in unseals too, with the passphrase or the recovery key.
+        v.seal(&root).unwrap();
+        assert!(matches!(v.login("wrong passphrase!!"), Err(VErr::Unauthorized)));
+        assert!(v.status().unwrap().sealed);
+        let (tok, _) = v.login(&out.recovery_key).unwrap();
+        assert!(!v.status().unwrap().sealed);
+        assert!(v.authenticate(&tok).is_ok());
+
+        // The name is reserved, so nobody can mint a look-alike that never expires.
+        assert!(matches!(v.create_token(&root, SESSION_NAME, Role::Admin, vec![], None), Err(VErr::BadRequest(_))));
+
+        // A session that has run out stops working, and tampering with its expiry is caught.
+        let (tok, _) = v.login(PASS).unwrap();
+        let (id, _) = parse_token(&tok).unwrap();
+        v.db().execute("UPDATE tokens SET expires_at=?1 WHERE id=?2", params![now() + 999_999, id]).unwrap();
+        assert!(matches!(v.authenticate(&tok), Err(VErr::Unauthorized)));
+        v.audit_verify(&root).unwrap();
     }
 
     #[test]

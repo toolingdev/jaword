@@ -62,6 +62,12 @@ pub struct GiftInfo {
     pub last4: String,
     #[serde(default)]
     pub initial_cents: i64,
+    /// 1..=12, or 0 when not recorded. Prepaid cards from the card networks expire.
+    #[serde(default)]
+    pub exp_month: u8,
+    /// Four digits, or 0 when not recorded.
+    #[serde(default)]
+    pub exp_year: u16,
     /// Owned by the vault: changed only through `Vault::ledger_add`.
     #[serde(default)]
     pub ledger: Vec<Entry>,
@@ -87,6 +93,9 @@ struct GiftValue {
     number: String,
     #[serde(default)]
     pin: String,
+    /// Security code, on gift cards that work like payment cards.
+    #[serde(default)]
+    cvv: String,
 }
 
 /// What the vault learns from a card value without keeping the number.
@@ -137,19 +146,27 @@ pub fn inspect(kind: &str, value: &str) -> Result<Facts, &'static str> {
             if v.pin.len() > 32 || !v.pin.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err("gift card PIN must be at most 32 characters with no spaces");
             }
+            if !(v.cvv.is_empty() || ((3..=4).contains(&v.cvv.len()) && v.cvv.bytes().all(|b| b.is_ascii_digit()))) {
+                return Err("security code must be 3 or 4 digits");
+            }
             Ok(Facts { last4: last4(&v.number), brand: String::new() })
         }
         _ => Err("not a card"),
     }
 }
 
-pub fn validate_card(c: &CardInfo) -> Result<(), &'static str> {
-    if c.exp_month > 12 || !(c.exp_year == 0 || (2000..=2100).contains(&c.exp_year)) {
+fn validate_expiry(month: u8, year: u16) -> Result<(), &'static str> {
+    if month > 12 || !(year == 0 || (2000..=2100).contains(&year)) {
         return Err("expiry date is not valid");
     }
-    if (c.exp_month == 0) != (c.exp_year == 0) {
+    if (month == 0) != (year == 0) {
         return Err("expiry needs both a month and a year");
     }
+    Ok(())
+}
+
+pub fn validate_card(c: &CardInfo) -> Result<(), &'static str> {
+    validate_expiry(c.exp_month, c.exp_year)?;
     if c.holder.len() > 100 || c.zip.len() > 16 {
         return Err("card field too long");
     }
@@ -157,6 +174,7 @@ pub fn validate_card(c: &CardInfo) -> Result<(), &'static str> {
 }
 
 pub fn validate_gift(g: &GiftInfo) -> Result<(), &'static str> {
+    validate_expiry(g.exp_month, g.exp_year)?;
     if g.merchant.len() > 100 {
         return Err("store name too long");
     }
@@ -204,6 +222,10 @@ mod tests {
         let g = inspect(GIFT_CARD, r#"{"number":"ABCD-1234-XYZ9","pin":"8842"}"#).unwrap();
         assert_eq!(g.last4, "XYZ9");
         assert!(inspect(GIFT_CARD, r#"{"number":"AB"}"#).is_err());
+        assert!(inspect(GIFT_CARD, r#"{"number":"4111111111111111","pin":"1234","cvv":"737"}"#).is_ok());
+        assert!(inspect(GIFT_CARD, r#"{"number":"4111111111111111","cvv":"7"}"#).is_err());
+        assert!(validate_gift(&GiftInfo { exp_month: 13, exp_year: 2030, ..Default::default() }).is_err());
+        assert!(validate_gift(&GiftInfo { exp_month: 6, exp_year: 2031, ..Default::default() }).is_ok());
         assert!(inspect(GIFT_CARD, r#"{"number":"ABCD1234","pin":"12 34"}"#).is_err());
         assert!(inspect("password", "x").is_err());
     }

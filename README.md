@@ -222,6 +222,19 @@ every vault that trusts its key. Protect that account, or sign releases
 yourself with a key that needs a human approval per signature and trust
 only that key in `/etc/jaword/release_signers`.
 
+## Signing in
+
+- **The owner** signs in to the web UI with the passphrase alone. It unseals
+  the vault if it is sealed and starts an admin session that lasts 12 hours
+  or until sign-out. Anyone who knows the passphrase can already decrypt the
+  vault, so a second secret on top added a step and no protection.
+- **Agents, scripts and people given limited access** use an access token.
+  Tokens work only while the vault is unsealed and can be scoped and revoked.
+
+Passphrase guesses are throttled the same way as unseal: one at a time, a
+memory-hard key derivation per try, a delay on failure, and a per-address
+failure limit.
+
 ## Usernames
 
 `jaword username` makes up a username such as `quietfalcon482`: two short
@@ -236,7 +249,9 @@ until you save the login.
 
 Payment cards and gift cards are items like any other, with two differences.
 
-- The number, security code and PIN are the sealed value. What can be seen
+- The number, security code and PIN are the sealed value. A gift card can
+  carry all three plus an expiry, for prepaid cards that work like payment
+  cards. What can be seen
   without revealing (brand, last four digits, expiry, balance) is worked out
   by the vault from the number, so a client cannot mislabel a card.
 - A gift card keeps a ledger. The balance is the starting amount plus every
@@ -247,6 +262,7 @@ Payment cards and gift cards are items like any other, with two differences.
 ```bash
 jaword card new personal/cards/everyday --title "Everyday Visa" --exp 08/29
 jaword gift new personal/gift/bookshop --merchant Bookshop --balance 50
+jaword gift new personal/gift/prepaid --merchant Visa --balance 100 --exp 06/31
 jaword gift spend personal/gift/bookshop 12.34 --note "two paperbacks"
 jaword gift balance personal/gift/bookshop
 ```

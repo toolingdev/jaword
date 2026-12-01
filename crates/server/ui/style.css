@@ -368,3 +368,7 @@ dialog.palette { padding: 0; width: min(560px, calc(100% - 32px)); margin-top: 1
 .withbtn { position: relative; }
 .withbtn input { padding-right: 42px; }
 .withbtn .iconbtn { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 32px; height: 32px; }
+/* First row of a new-item dialog: what it is and where it goes. */
+.two.lead { margin-bottom: 14px; }
+.kv dd.bad { color: var(--red); }
+.gate .card .link { margin-top: 14px; }
