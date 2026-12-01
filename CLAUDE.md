@@ -55,7 +55,10 @@ vault. It needs `pass` and `pid` files beside the database.
 `scripts/release.sh vX.Y.Z` bumps versions, tags and pushes. GitHub Actions
 builds, signs with the key in the `JAWORD_RELEASE_KEY` secret and publishes.
 Never attach locally built binaries to a release: they embed paths from the
-build machine. Keep `extension/manifest.json`'s version in step. A vault
+build machine. Bump `extension/manifest.json`'s version on every extension
+change: the popup compares the version on disk with the one running and
+restarts the extension when they differ, which is how an unpacked install
+picks up new code without a manual reload. A vault
 updates itself from a signed release (`jaword update apply vX.Y.Z`) and
 restarts sealed.
 

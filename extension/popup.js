@@ -279,7 +279,24 @@ async function viewMain() {
 }
 
 // ---- start -----------------------------------------------------------------
+// The browser reads this popup from disk every time it opens, but keeps
+// running the background worker it loaded earlier. If the copy on disk is a
+// newer version than the one running, restart the extension so both match.
+// Signing in again afterwards is the price; it cannot loop, because after
+// the restart the two versions are the same.
+async function updateSelf() {
+  try {
+    const onDisk = await (await fetch(chrome.runtime.getURL("manifest.json"), { cache: "no-store" })).json();
+    const running = chrome.runtime.getManifest().version;
+    if (!onDisk.version || onDisk.version === running) return false;
+    show(header(), h("p", { class: "lead" }, `Updating jaword from ${running} to ${onDisk.version}.`), h("p", {}, "Click the jaword icon again in a moment and sign in."));
+    setTimeout(() => chrome.runtime.reload(), 1200);
+    return true;
+  } catch (_) { return false; }
+}
+
 async function main() {
+  if (await updateSelf()) return;
   try { [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); } catch (_) { tab = null; }
   host = tab && tab.url ? J.hostOf(tab.url) : "";
   const vault = await J.vaultUrl();

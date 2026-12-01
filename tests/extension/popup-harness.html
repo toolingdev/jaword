@@ -12,7 +12,7 @@
 // Runs the real popup scripts in an ordinary page, with a stand-in for the
 // browser's extension API and canned answers from the vault. It catches what
 // a syntax check cannot: scripts that fail to load, and screens that fail to
-// draw. Choose the starting state with ?state=setup|lock|main|ask|badlogin|sparse|allowed.
+// draw. Choose the starting state with ?state=setup|lock|main|ask|badlogin|sparse|allowed|stale.
 // Wrapped so the harness's own names cannot clash with the popup's.
 (() => {
 const want = new URLSearchParams(location.search).get("state") || "main";
@@ -32,7 +32,7 @@ window.chrome = {
   scripting: { executeScript: async (o) => { window.harness.calls.push(o.files ? "inject" : "fill"); return [{ result: o.files ? null : { filled: ["username"], fields: 2, user: true, pass: false, card: false, address: false } }]; } },
   action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
   alarms: { create: () => {} },
-  runtime: { id: "harness", sendMessage: () => {}, lastError: null },
+  runtime: { id: "harness", sendMessage: () => {}, lastError: null, getURL: (p) => "https://extension.invalid/" + p, getManifest: () => ({ version: "1.0.0" }), reload: () => { window.harness.calls.push("reload extension"); } },
 };
 const items = [
   { path: "web/example", kind: "password", balance_cents: null, meta: { title: "Example", username: "quietfalcon482", url: "https://example.com", notes: "", tags: [] } },
@@ -44,6 +44,8 @@ const items = [
 ];
 window.fetch = async (url, opts) => {
   const path = new URL(url).pathname;
+  // stale: the copy on disk is newer than the one running, so the popup must restart the extension.
+  if (path === "/manifest.json") return { ok: true, status: 200, json: async () => ({ version: want === "stale" ? "1.0.1" : "1.0.0" }) };
   window.harness.calls.push((opts.method || "GET") + " " + path);
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body });
   if (path === "/v1/sys/login") return want === "badlogin" ? reply(403, { error: "forbidden", message: "host or origin not allowed" }) : reply(200, { token: "jw_test", expires_at: Date.now() / 1000 + 3600 });
