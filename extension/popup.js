@@ -2,7 +2,7 @@
 // Opening the popup is what gives the extension access to the current tab
 // (activeTab), so nothing runs on a page until you click the jaword icon.
 const app = document.getElementById("app");
-let tab = null, host = "", items = [], note = null;
+let tab = null, host = "", items = [], note = null, page = null;
 
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
@@ -90,7 +90,10 @@ async function doFill(item, request) {
   try {
     const filled = await J.fillItem(tab.id, item);
     if (filled.length) {
-      say("ok", "Filled: " + filled.join(", ") + ".");
+      const what = filled.length === 1 ? "the " + filled[0] : filled.slice(0, -1).join(", ") + " and " + filled[filled.length - 1];
+      // Sites that ask for the username first show the password box on the next screen.
+      const more = filled.length === 1 && filled[0] === "username" && item.kind !== "identity" ? " When the page asks for the password, click jaword again." : "";
+      say("ok", `Filled ${what} from ${J.titleOf(item)}.${more}`);
       if (request) await J.api("POST", "/v1/fill/resolve", { id: request.id, outcome: "filled", detail: filled.join(", ") });
       return viewMain();
     }
@@ -113,6 +116,24 @@ async function doFill(item, request) {
   viewMain();
 }
 
+// What a click on Fill will do on this page, in the button itself.
+function fillLabel(s) {
+  const kind = J.FILLABLE[s.kind];
+  if (kind === "card") return "Fill card";
+  if (kind === "person") return "Fill details";
+  if (!page) return "Fill";
+  if (page.user && page.pass) return "Fill login";
+  if (page.pass) return "Fill password";
+  if (page.user) return "Fill username";
+  return "Fill";
+}
+// One line under the header: what this page is asking for.
+function pageLine() {
+  if (!page) return null;
+  const asks = [page.user && page.pass ? "a username and password" : page.pass ? "a password" : page.user ? "a username" : null, page.card && "card details", page.address && "an address"].filter(Boolean);
+  return h("p", { class: "asks" }, asks.length ? "This page asks for " + asks.join(", ") + "." : "No sign-in or payment boxes found on this page.");
+}
+
 function itemRow(s, opts) {
   const fillable = !!J.FILLABLE[s.kind];
   const login = s.kind === "password" || s.kind === "api_key";
@@ -122,11 +143,11 @@ function itemRow(s, opts) {
     if (elsewhere && !fillBtn.dataset.sure) {
       fillBtn.dataset.sure = "1"; fillBtn.textContent = "Fill anyway";
       note = h("div", { class: "note warn" }, `Saved for ${siteOf(s)}, and this page is ${host || "something else"}. Click again only if you trust this page.`);
-      const old = app.querySelector(".note"); if (old) old.replaceWith(note); else app.append(note);
+      const old = app.querySelector(".note"); if (old) old.replaceWith(note); else app.querySelector(".top").after(note);
       return;
     }
     doFill(s);
-  } }, "Fill");
+  } }, fillLabel(s));
   const reveal = async () => (await J.api("POST", "/v1/secrets/reveal", { path: s.path })).value;
   return h("li", { class: "item" },
     h("div", { class: "what" }, h("div", { class: "name" }, J.titleOf(s)), h("div", { class: "sub" }, J.summary(s) || (opts && opts.sub) || s.kind.replace("_", " "))),
@@ -226,9 +247,10 @@ async function viewMain() {
   search.addEventListener("input", () => { query = search.value; draw(); });
   draw();
   show(header(h("button", { class: "btn small quiet", title: "Sign out of the extension", onclick: async () => { try { await J.api("POST", "/v1/logout", {}); } catch (_) { /* already gone */ } await J.clearSession(); main(); } }, "Lock")),
+    note, pageLine(),
     pending.map(askCard),
     await ruleOffer(),
-    search, listEl, note,
+    search, listEl,
     h("div", { class: "row" }, h("button", { class: "btn small", onclick: saveLogin }, "Save the login on this page")));
 }
 
@@ -247,6 +269,7 @@ async function main() {
     if (ex.status === 401 || ex.status === 503) return viewLock(vault);
     return show(header(), h("div", { class: "note bad" }, ex.message), h("div", { class: "row" }, h("button", { class: "btn", onclick: main }, "Try again"), h("button", { class: "btn quiet", onclick: () => viewSetup(vault) }, "Change vault")));
   }
+  page = tab ? await J.probe(tab.id) : null;
   // Carry on with a fill that was waiting for access to a payment frame.
   const { resume } = await chrome.storage.session.get("resume");
   if (resume) {

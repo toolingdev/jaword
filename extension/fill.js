@@ -59,9 +59,17 @@
     }
     return false;
   }
+  // Show on the page which boxes were just filled: a green outline for a moment.
+  function flash(el) {
+    const before = el.style.outline, offset = el.style.outlineOffset;
+    el.style.outline = "2px solid #35d07f";
+    el.style.outlineOffset = "1px";
+    setTimeout(() => { el.style.outline = before; el.style.outlineOffset = offset; }, 1800);
+  }
   function put(el, value, candidates) {
-    if (el.tagName === "SELECT") return setSelect(el, candidates || [value]);
+    if (el.tagName === "SELECT") { if (!setSelect(el, candidates || [value])) return false; flash(el); return true; }
     setText(el, value);
+    flash(el);
     return true;
   }
 
@@ -80,9 +88,9 @@
     return filled;
   }
 
-  function fillLogin(d, fields) {
-    const filled = [];
-    const pw = fields.find((f) => f.type === "password" && !ac(f).includes("new-password")) || fields.find((f) => f.type === "password");
+  // The sign-in boxes on this page: a password box, a username box, both or neither.
+  function loginFields(fields) {
+    const pw = fields.find((f) => f.type === "password" && !ac(f).includes("new-password")) || fields.find((f) => f.type === "password") || null;
     const texty = (f) => f.tagName === "INPUT" && ["text", "email", "tel", ""].includes(f.type || "");
     let user = null;
     if (pw) {
@@ -92,8 +100,13 @@
     } else {
       user = fields.find((f) => texty(f) && (ac(f).includes("username") || ac(f).includes("email") || /user|e ?mail|login|account ?(name|id)|member ?id/.test(hint(f)))) || null;
     }
-    if (user && d.username) { setText(user, d.username); filled.push("username"); }
-    if (pw && d.password) { setText(pw, d.password); filled.push("password"); }
+    return { user, pw };
+  }
+  function fillLogin(d, fields) {
+    const filled = [];
+    const { user, pw } = loginFields(fields);
+    if (user && d.username) { put(user, d.username); filled.push("username"); }
+    if (pw && d.password) { put(pw, d.password); filled.push("password"); }
     return filled;
   }
 
@@ -131,7 +144,7 @@
     }
     if (mm && yyyy && !filled.includes("expiry month") && !filled.includes("expiry year")) {
       const el = fields.find((f) => !used.has(f) && f.tagName === "INPUT" && (ac(f).includes("cc-exp") || /exp|valid (thru|through|until)|mm ?\/ ?yy/.test(hint(f))));
-      if (el) { setText(el, expBox(el)); used.add(el); filled.push("expiry"); }
+      if (el) { put(el, expBox(el)); used.add(el); filled.push("expiry"); }
     }
     return filled;
   }
@@ -158,7 +171,7 @@
     const filled = apply(rules, fields);
     if (bm) {
       const el = fields.find((f) => ac(f).includes("bday") || /birth|\bdob\b/.test(hint(f)));
-      if (el && el.tagName === "INPUT") { setText(el, el.type === "date" ? bday : `${bm[2]}/${bm[3]}/${bm[1]}`); filled.push("birthday"); }
+      if (el && el.tagName === "INPUT") { put(el, el.type === "date" ? bday : `${bm[2]}/${bm[3]}/${bm[1]}`); filled.push("birthday"); }
     }
     return filled;
   }
@@ -168,6 +181,14 @@
       const fields = controls(document).filter(usable);
       const filled = d.kind === "login" ? fillLogin(d, fields) : d.kind === "card" ? fillCard(d, fields) : d.kind === "person" ? fillPerson(d, fields) : [];
       return { filled, fields: fields.length };
+    },
+    // What this page is asking for, so the popup can say what a click will do.
+    scan() {
+      const fields = controls(document).filter(usable);
+      const { user, pw } = loginFields(fields);
+      const card = fields.some((f) => ac(f).includes("cc-number") || /(card|cc|gift).{0,14}(number|num\b|no\b|#)|cardnumber|ccnum/.test(hint(f)));
+      const address = fields.some((f) => ["address-line1", "street-address", "postal-code"].some((t) => ac(f).includes(t)) || /street|address.{0,6}(line)? ?1|\bzip|postal/.test(hint(f)));
+      return { user: !!user, pass: !!pw, card, address };
     },
     // Origins of embedded frames, so the popup can ask to reach a payment form inside one.
     frames() {

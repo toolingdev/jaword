@@ -83,6 +83,23 @@ const J = (() => {
     for (const r of results || []) for (const name of (r.result && r.result.filled) || []) filled.add(name);
     return [...filled];
   }
+  // What the page in this tab is asking for: { user, pass, card, address }, or null
+  // when the browser does not let extensions look at the page.
+  async function probe(tabId) {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["fill.js"] });
+      const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: () => window.__jaword.scan() });
+      const seen = { user: false, pass: false, card: false, address: false };
+      for (const r of results || []) for (const k of Object.keys(seen)) if (r.result && r.result[k]) seen[k] = true;
+      return seen;
+    } catch (_) {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, files: ["fill.js"] });
+        const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: () => window.__jaword.scan() });
+        return (r && r.result) || null;
+      } catch (_) { return null; }
+    }
+  }
   async function frameOrigins(tabId) {
     try {
       const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: () => (window.__jaword ? window.__jaword.frames() : []) });
@@ -99,5 +116,5 @@ const J = (() => {
     return inject(tabId, fillData(item, value));
   }
 
-  return { api, vaultUrl, token, setSession, clearSession, hostOf, covers, usd, summary, titleOf, fillData, fillItem, frameOrigins, FILLABLE };
+  return { api, vaultUrl, token, setSession, clearSession, hostOf, covers, usd, summary, titleOf, fillData, fillItem, frameOrigins, probe, FILLABLE };
 })();

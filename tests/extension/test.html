@@ -65,6 +65,23 @@ lines.push((heard === 2 ? "PASS  " : (failed++, "FAIL  ")) + "fill fires input a
 stage.innerHTML = `<form><input name="u" value="someone"><input type="password" name="p" value="typed-secret"></form>`;
 const read = window.__jaword.read();
 lines.push((read && read.username === "someone" && read.password === "typed-secret" ? "PASS  " : (failed++, "FAIL  ")) + "read() returns what is typed in a login form");
+const scans = [
+  [`<form><input type="text" autocomplete="username"></form>`, "user"],
+  [`<form><input type="password"></form>`, "pass"],
+  [`<form><input name="email" type="email"><input type="password"></form>`, "user,pass"],
+  [`<label for="cn">Card number</label><input id="cn"><input name="cvv">`, "card"],
+  [`<input name="address1"><input name="zipCode">`, "address"],
+  [`<p>nothing here</p><input type="checkbox">`, ""],
+];
+for (const [html, want] of scans) {
+  stage.innerHTML = html;
+  const got = Object.entries(window.__jaword.scan()).filter(([, v]) => v).map(([k]) => k).join(",");
+  lines.push((got === want ? "PASS  " : (failed++, "FAIL  ")) + `scan() sees "${want || "nothing"}"` + (got === want ? "" : ` (got "${got}")`));
+}
+stage.innerHTML = `<input name="email" type="email"><input name="pw" type="password">`;
+window.__jaword.fill(login);
+const lit = [...stage.querySelectorAll("input")].filter((el) => el.style.outline.includes("solid")).length;
+lines.push((lit === 2 ? "PASS  " : (failed++, "FAIL  ")) + "filled boxes are outlined on the page (" + lit + ")");
 stage.innerHTML = `<iframe src="https://pay.example.net/form"></iframe><iframe src="/local"></iframe>`;
 const fr = window.__jaword.frames();
 lines.push((fr.length === 1 && fr[0] === "https://pay.example.net" ? "PASS  " : (failed++, "FAIL  ")) + "frames() lists only frames from other sites (" + fr.join(",") + ")");

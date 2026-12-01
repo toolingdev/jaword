@@ -29,7 +29,7 @@ window.chrome = {
   storage: { local: area("local"), session: area("session") },
   permissions: { contains: async () => true, request: async () => true },
   tabs: { query: async () => [{ id: 1, url: "https://www.example.com/login" }] },
-  scripting: { executeScript: async (o) => { window.harness.calls.push(o.files ? "inject" : "fill"); return [{ result: o.files ? null : { filled: ["username", "password"], fields: 2 } }]; } },
+  scripting: { executeScript: async (o) => { window.harness.calls.push(o.files ? "inject" : "fill"); return [{ result: o.files ? null : { filled: ["username"], fields: 2, user: true, pass: false, card: false, address: false } }]; } },
   action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
   alarms: { create: () => {} },
   runtime: { id: "harness" },
