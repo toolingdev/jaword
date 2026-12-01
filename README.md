@@ -352,7 +352,9 @@ Who has to ask, and who does not:
 
 Filling without a click needs the extension to have standing access to the
 site ("Allow on all sites" in the popup, or per site when you tick "Always
-allow"), and the site must be the tab in front of you.
+allow"). It looks through every open tab on the site the agent named, the
+front one first, and fills the first whose page has the right boxes, so an
+agent working in a background tab is found.
 
 Two limits to know. The value never comes back from the vault, but an agent
 that also drives the browser can read a password off the page once it is

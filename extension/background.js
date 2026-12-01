@@ -4,9 +4,9 @@
 // - A request you still have to answer: the jaword icon gets a number.
 // - A request the vault says needs no answer (the agent has the autofill
 //   permission, or you ticked "always allow", or you approved the same
-//   sign-in a moment ago): it is filled straight away, provided the tab in
-//   front of you is the site the agent named and jaword may reach that site.
-//   Otherwise it waits for your click like any other.
+//   sign-in a moment ago): it is filled straight away into an open tab on
+//   the site the agent named, front or background, provided jaword may
+//   reach that site. Otherwise it waits for your click like any other.
 if (typeof importScripts === "function") importScripts("shared.js");
 
 const ALARM = "jaword-poll";
@@ -14,12 +14,37 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tried = new Set();   // requests already attempted, so a miss is not retried in a loop
 let running = false;
 
-// Returns "filled", "failed" (looked, found no boxes) or "wait" (cannot reach the page; ask the owner).
+// Which tab should this go into? The agent's page is often not the one in
+// front of you, so look at every tab on the named site: the front one first,
+// then the most recently used. A tab qualifies only if its page actually
+// has the boxes this item fills. Nothing secret is fetched while looking.
+async function findTab(f) {
+  const seen = new Set(), tabs = [];
+  const add = (t) => { if (t && t.id != null && !seen.has(t.id) && t.url && t.url.startsWith("https://") && J.covers(f.site, J.hostOf(t.url))) { seen.add(t.id); tabs.push(t); } };
+  try { (await chrome.tabs.query({ active: true, lastFocusedWindow: true })).forEach(add); } catch (_) { /* no window */ }
+  try {
+    // Tabs on other sites, and tabs jaword may not reach, are not returned at all.
+    const others = await chrome.tabs.query({ url: [`https://${f.site}/*`, `https://*.${f.site}/*`] });
+    others.sort((a, b) => (b.active - a.active) || ((b.lastAccessed || 0) - (a.lastAccessed || 0))).forEach(add);
+  } catch (_) { /* pattern not allowed */ }
+  if (!tabs.length) return { tab: null, reachable: false };
+  const kind = J.FILLABLE[f.kind] || "login";
+  for (const tab of tabs) {
+    const page = await J.probe(tab.id);
+    if (!page) continue;
+    if (kind === "login" ? (page.user || page.pass) : kind === "card" ? page.card : true) return { tab, reachable: true };
+  }
+  return { tab: null, reachable: true };
+}
+
+// Returns "filled", "failed" (reached the site, found no boxes) or "wait" (cannot reach a page on that site; ask the owner).
 async function tryAuto(f) {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  // Without access to the tab its address is hidden: no way to check the site, so do nothing.
-  if (!tab || !tab.url || !tab.url.startsWith("https://")) return "wait";
-  if (!J.covers(f.site, J.hostOf(tab.url))) return "wait";
+  const { tab, reachable } = await findTab(f);
+  if (!reachable) return "wait";
+  if (!tab) {
+    await J.api("POST", "/v1/fill/resolve", { id: f.id, outcome: "failed", detail: "no matching fields on any open " + f.site + " page" });
+    return "failed";
+  }
   const item = await J.api("GET", "/v1/secrets/get?path=" + encodeURIComponent(f.path));
   let filled;
   try { filled = await J.fillItem(tab.id, item); } catch (_) { return "wait"; }
