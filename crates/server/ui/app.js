@@ -8,7 +8,7 @@ const REVEAL_SECONDS = 30;
 const IDLE_LOCK_MS = 10 * 60 * 1000;
 const STALE_DAYS = 90;          // red: overdue for a change
 const AGING_DAYS = 30;          // amber: getting old
-const state = { token: null, me: null, view: "secrets", secrets: [], folders: [], folder: "", selected: null, sort: "name", onlyStale: false };
+const state = { token: null, me: null, view: "secrets", secrets: [], folders: [], folder: "", selected: null, sort: "name", onlyStale: false, type: "", q: "" };
 const root = document.getElementById("app");
 
 try { state.token = sessionStorage.getItem("jaword.token"); } catch (_) { /* storage blocked */ }
@@ -38,6 +38,15 @@ const ICONS = {
   copy: [["rect", { x: 9, y: 9, width: 11, height: 11, rx: 2 }], ["path", { d: "M5 15V6a2 2 0 0 1 2-2h9" }]],
   check: [["path", { d: "M5 12.5l4.5 4.5L19 7.5" }]],
   again: [["path", { d: "M20 12a8 8 0 1 1-2.6-5.9" }], ["path", { d: "M20 3.5V9h-5.5" }]],
+  // One per kind of item.
+  login: [["circle", { cx: 8, cy: 15.5, r: 4 }], ["path", { d: "M10.9 12.6 20 3.5M16.5 7l2.8 2.8M13.7 9.8l2 2" }]],
+  card: [["rect", { x: 3, y: 5, width: 18, height: 14, rx: 2.5 }], ["path", { d: "M3 10h18M7 15h4" }]],
+  gift: [["rect", { x: 4, y: 10.5, width: 16, height: 9.5, rx: 1.5 }], ["path", { d: "M3 7.5h18v3H3zM12 7.5V20M12 7.5c-1.6-3.2-5-3.6-5-1.6s2.6 1.6 5 1.6Zm0 0c1.6-3.2 5-3.6 5-1.6s-2.6 1.6-5 1.6Z" }]],
+  person: [["circle", { cx: 12, cy: 8, r: 3.5 }], ["path", { d: "M5 20c.6-3.6 3.3-5.5 7-5.5s6.4 1.9 7 5.5" }]],
+  code: [["path", { d: "M8 6.5 3 12l5 5.5M16 6.5l5 5.5-5 5.5M13.6 5l-3.2 14" }]],
+  terminal: [["rect", { x: 3, y: 4.5, width: 18, height: 15, rx: 2.5 }], ["path", { d: "M7 10l3 2.5L7 15M12.5 15H17" }]],
+  sliders: [["path", { d: "M4 7h8M16 7h4M4 12h2M10 12h10M4 17h10M18 17h2" }], ["circle", { cx: 14, cy: 7, r: 2 }], ["circle", { cx: 8, cy: 12, r: 2 }], ["circle", { cx: 16, cy: 17, r: 2 }]],
+  note: [["path", { d: "M6.5 3.5h7.5l4 4V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20V4a.5.5 0 0 1 .5-.5Z" }], ["path", { d: "M14 3.5V8h4M9 12.5h6M9 16h4" }]],
 };
 function icon(name) {
   const svg = document.createElementNS(SVGNS, "svg");
@@ -104,6 +113,20 @@ const ageText = (days) => (days === 0 ? "today" : days === 1 ? "1 day" : days + 
 const ageGrade = (days) => (days > STALE_DAYS ? "red" : days >= AGING_DAYS ? "amber" : "green");
 // Only things that are meant to be changed regularly have an age worth showing.
 const rotates = (s) => ["password", "api_key", "ssh_key"].includes(s.kind);
+// Every kind of item has a name, an icon and a colour family. The colours
+// say what a thing is; green, amber and red are kept for how it is doing.
+const KINDS = {
+  password: ["Login", "login", "login"], card: ["Payment card", "card", "card"], gift_card: ["Gift card", "gift", "gift"],
+  identity: ["Person or address", "person", "person"], api_key: ["API key", "code", "key"], ssh_key: ["SSH key", "terminal", "key"],
+  config: ["Configuration", "sliders", "note"], note: ["Note", "note", "note"],
+};
+const kindOf = (s) => KINDS[s.kind] || ["Item", "note", "note"];
+const kindTile = (s, big) => h("span", { class: "ktile k-" + kindOf(s)[2] + (big ? " big" : ""), title: kindOf(s)[0] }, icon(kindOf(s)[1]));
+// The type filter above the list: [id, label, icon, kinds it covers].
+const TYPES = [
+  ["login", "Logins", "login", ["password"]], ["card", "Cards", "card", ["card"]], ["gift", "Gift cards", "gift", ["gift_card"]],
+  ["person", "People", "person", ["identity"]], ["key", "Keys", "code", ["api_key", "ssh_key"]], ["note", "Notes", "note", ["config", "note"]],
+];
 const lamp = (colour) => h("span", { class: "lamp " + (colour || ""), "aria-hidden": "true" });
 const who = (actor) => (actor || "").split(":")[0] || "unknown";
 
@@ -260,6 +283,7 @@ function palette() {
     ["New folder", () => folderDialog(null, vaultReload || (() => go("secrets")))],
     ["Import from another password manager", () => importDialog(vaultReload || (() => go("secrets")))],
     ["Show passwords overdue for a change", () => { state.onlyStale = true; state.folder = ""; go("secrets"); }],
+    ...TYPES.map((t) => ["Show only " + t[1].toLowerCase(), () => { state.type = t[0]; state.folder = ""; state.onlyStale = false; state.q = ""; go("secrets"); }]),
     ["Go to Vault", () => go("secrets")],
   ];
   if (isAdmin()) commands.push(["Go to Tokens", () => go("tokens")], ["Go to Audit log", () => go("audit")], ["Go to Updates", () => go("updates")], ["Seal the vault", sealVault]);
@@ -271,7 +295,7 @@ function palette() {
   function draw() {
     const q = input.value.trim().toLowerCase();
     const items = state.secrets.filter((s) => !q || itemName(s).toLowerCase().includes(q) || s.path.includes(q) || s.meta.url.toLowerCase().includes(q) || s.meta.username.toLowerCase().includes(q) || s.meta.tags.some((t) => t.toLowerCase().includes(q)))
-      .slice(0, 8).map((s) => ({ label: itemName(s), side: [isPerson(s) ? personSummary(s) : isCardish(s) ? cardSummary(s) : s.meta.username, folderLabel(folderOf(s.path))].filter(Boolean).join("   "), run: () => { state.selected = s.path; state.folder = ""; state.onlyStale = false; go("secrets"); } }));
+      .slice(0, 8).map((s) => ({ label: itemName(s), side: [isPerson(s) ? personSummary(s) : isCardish(s) ? cardSummary(s) : s.meta.username, folderLabel(folderOf(s.path))].filter(Boolean).join("   "), run: () => { state.selected = s.path; state.folder = ""; state.onlyStale = false; state.type = ""; state.q = ""; go("secrets"); } }));
     const cmds = commands.filter(([l]) => !q || l.toLowerCase().includes(q)).map(([label, run]) => ({ label, run, cmd: true }));
     rows = q ? [...items, ...cmds] : [...cmds, ...items];
     at = Math.min(at, Math.max(0, rows.length - 1));
@@ -345,6 +369,17 @@ async function viewSecrets(main) {
   const treeEl = h("nav", { class: "tree", "aria-label": "Folders" });
   const tableEl = h("div", {});
   const detailEl = h("div", {});
+  // The heading row is built once so the filter box keeps its focus while you type.
+  const capEl = h("div", { class: "cap grow" });
+  const qInput = h("input", { type: "search", class: "qfilter", placeholder: "Filter this list", value: state.q, autocomplete: "off", spellcheck: "false", "aria-label": "Filter this list" });
+  qInput.addEventListener("input", () => { state.q = qInput.value; renderTable(); });
+  const chipsEl = h("div", { class: "types", role: "group", "aria-label": "Show one type" });
+  const listEl = h("div", {});
+  tableEl.replaceChildren(
+    h("div", { class: "tablehead" }, capEl, qInput,
+      h("button", { class: "btn small", onclick: () => importDialog(reload) }, "Import"),
+      h("button", { class: "btn primary small", onclick: () => secretDialog(null, reload) }, "New item")),
+    chipsEl, listEl);
   main.replaceChildren(noticeEl,
     h("div", { class: "deck" },
       h("div", { class: "folders" }, h("div", { class: "cap" }, "Folders"), treeEl),
@@ -391,30 +426,42 @@ async function viewSecrets(main) {
   }
 
   function renderTable() {
-    let rows = state.secrets.filter((s) => (!state.folder || s.path.startsWith(state.folder + "/")) && (!state.onlyStale || (rotates(s) && daysSince(s.changed_at) > STALE_DAYS)));
+    const scope = state.secrets.filter((s) => (!state.folder || s.path.startsWith(state.folder + "/")) && (!state.onlyStale || (rotates(s) && daysSince(s.changed_at) > STALE_DAYS)));
+    const type = TYPES.find((t) => t[0] === state.type);
+    const q = state.q.trim().toLowerCase();
+    const account = (s) => (isPerson(s) ? personSummary(s) : isCardish(s) ? cardSummary(s) : s.meta.username) || "";
+    let rows = scope.filter((s) => (!type || type[3].includes(s.kind)) && (!q || [itemName(s), account(s), s.path, s.meta.url, (s.meta.tags || []).join(" ")].join(" ").toLowerCase().includes(q)));
     if (state.sort === "age") rows = [...rows].sort((a, b) => (rotates(b) ? daysSince(b.changed_at) : -1) - (rotates(a) ? daysSince(a.changed_at) : -1));
     else rows = [...rows].sort((a, b) => itemName(a).localeCompare(itemName(b)));
     const sorter = (key, label) => h("button", { class: state.sort === key ? "on" : null, title: "Sort by " + label.toLowerCase(), onclick: () => { state.sort = key; renderTable(); } }, label);
-    const newBtn = h("button", { class: "btn primary small", onclick: () => secretDialog(null, reload) }, "New item");
-    const title = h("div", { class: "tablehead" }, h("div", { class: "cap grow" }, state.onlyStale ? "Overdue for a change" : state.folder ? folderLabel(state.folder) : "All items"),
-      h("button", { class: "btn small", onclick: () => importDialog(reload) }, "Import"), newBtn);
-    title.style.marginBottom = "6px";
+    capEl.textContent = state.onlyStale ? "Overdue for a change" : state.folder ? folderLabel(state.folder) : "All items";
+    if (qInput.value !== state.q) qInput.value = state.q;
+
+    // Type chips, counted within the folder you are in. Types you have none of are left out.
+    const count = (t) => scope.filter((s) => t[3].includes(s.kind)).length;
+    const chip = (id, label, ic, n) => h("button", { class: "tchip" + (id ? " k-" + id : "") + (state.type === id ? " on" : ""), "aria-pressed": state.type === id ? "true" : "false",
+      onclick: () => { state.type = id; renderTable(); } }, ic && icon(ic), label, h("span", { class: "cnt" }, n));
+    const present = TYPES.filter((t) => count(t) > 0 || state.type === t[0]);
+    chipsEl.replaceChildren(...(present.length > 1 || state.type ? [chip("", "All", null, scope.length), ...present.map((t) => chip(t[0], t[1], t[2], count(t)))] : []));
+
     if (!rows.length) {
-      if (state.secrets.length) return tableEl.replaceChildren(title, h("div", { class: "empty" }, state.onlyStale ? "Nothing is overdue." : "This folder is empty."));
+      if (scope.length) return listEl.replaceChildren(h("div", { class: "empty" }, h("p", {}, "Nothing here matches."),
+        h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => { state.type = ""; state.q = ""; renderTable(); } }, "Show everything"))));
+      if (state.secrets.length) return listEl.replaceChildren(h("div", { class: "empty" }, state.onlyStale ? "Nothing is overdue." : "This folder is empty."));
       const starter = (n) => h("button", { class: "btn small", onclick: async () => { try { await api("POST", "/v1/folders/create", { path: slug(n) }); reload(); } catch (e) { fail(e); } } }, n);
       const have = new Set(state.folders.map((f) => f.path));
       const ideas = ["Personal", "Work", "Family"].filter((n) => !have.has(slug(n)));
-      return tableEl.replaceChildren(title, h("div", { class: "empty" },
+      return listEl.replaceChildren(h("div", { class: "empty" },
         h("p", {}, "The vault is empty. Add an item, or use Import to bring everything over from another password manager."),
         ideas.length > 0 && h("div", { class: "row" }, h("span", {}, "Start with a folder:"), ideas.map(starter), h("button", { class: "link", onclick: () => folderDialog(null, reload) }, "or name your own"))));
     }
-    tableEl.replaceChildren(title, h("table", { class: "grid" },
+    listEl.replaceChildren(h("table", { class: "grid" },
       h("thead", {}, h("tr", {}, h("th", {}, sorter("name", "Name")), h("th", { class: "us" }, "Account"), h("th", {}, sorter("age", "Last changed")), h("th", {}, "Rotation"), h("th", { class: "ver" }, "Ver"))),
       h("tbody", {}, rows.map((s) => h("tr", { class: state.selected === s.path ? "on" : null, tabindex: "0",
         onclick: () => { state.selected = s.path; renderTable(); renderDetail(); },
         onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); state.selected = s.path; renderTable(); renderDetail(); } } },
-        h("td", { class: "nm" }, itemName(s), !state.folder && folderOf(s.path) && h("small", {}, folderLabel(folderOf(s.path)))),
-        h("td", { class: "us" }, isPerson(s) ? personSummary(s) : isCardish(s) ? cardSummary(s) : s.meta.username),
+        h("td", { class: "nm" }, h("div", { class: "nmrow" }, kindTile(s), h("div", {}, itemName(s), !state.folder && folderOf(s.path) && h("small", {}, folderLabel(folderOf(s.path)))))),
+        h("td", { class: "us" }, account(s)),
         h("td", {}, ageCell(s)),
         h("td", { class: "rot" + (s.has_driver ? " auto" : "") }, s.pending_rotation ? "Pending" : s.has_driver ? (s.rotate_every_days ? every(s.rotate_every_days).replace(/^e/, "E") : "On request") : rotates(s) ? "By hand" : "—"),
         h("td", { class: "ver" }, s.current_version))))));
@@ -497,8 +544,8 @@ function secretPanel(d, reload) {
   const statusText = d.pending_rotation ? "Rotation pending" : grade === "red" ? "Overdue, v" + d.current_version : "Current, v" + d.current_version;
   const drv = d.driver ? rotationSummary(d.driver) : d.has_driver ? (d.rotate_every_days ? every(d.rotate_every_days).replace(/^e/, "E") : "On request") : "By hand";
   return h("div", { class: "insp" },
-    h("div", { class: "top" },
-      h("div", { class: "grow" }, h("h3", {}, m.title || pretty(leafOf(d.path))), h("div", { class: "where" }, folderLabel(folderOf(d.path)))),
+    h("div", { class: "top" }, kindTile(d, true),
+      h("div", { class: "grow" }, h("h3", {}, m.title || pretty(leafOf(d.path))), h("div", { class: "where" }, kindOf(d)[0] + (folderOf(d.path) ? ", " + folderLabel(folderOf(d.path)) : ""))),
       h("div", { class: "status" }, lamp(d.pending_rotation ? "amber" : grade), statusText)),
     plate, note,
     h("dl", { class: "kv" },
@@ -648,8 +695,8 @@ function cardPanel(d, reload) {
   const ledger = gift ? [...(info.ledger || [])].reverse() : [];
   const earlier = d.versions.filter((v) => v.state !== "current");
   return h("div", { class: "insp" },
-    h("div", { class: "top" },
-      h("div", { class: "grow" }, h("h3", {}, m.title || pretty(leafOf(d.path))), h("div", { class: "where" }, folderLabel(folderOf(d.path)))),
+    h("div", { class: "top" }, kindTile(d, true),
+      h("div", { class: "grow" }, h("h3", {}, m.title || pretty(leafOf(d.path))), h("div", { class: "where" }, kindOf(d)[0] + (folderOf(d.path) ? ", " + folderLabel(folderOf(d.path)) : ""))),
       h("div", { class: "status" }, lamp(grade), statusText)),
     numPlate, codes.map((c) => c.plate), note,
     h("dl", { class: "kv" },
@@ -931,8 +978,8 @@ function personPanel(d, reload) {
   };
   const addr = addressLines(p);
   return h("div", { class: "insp" },
-    h("div", { class: "top" },
-      h("div", { class: "grow" }, h("h3", {}, m.title || p.full_name || pretty(leafOf(d.path))), h("div", { class: "where" }, folderLabel(folderOf(d.path))))),
+    h("div", { class: "top" }, kindTile(d, true),
+      h("div", { class: "grow" }, h("h3", {}, m.title || p.full_name || pretty(leafOf(d.path))), h("div", { class: "where" }, kindOf(d)[0] + (folderOf(d.path) ? ", " + folderLabel(folderOf(d.path)) : "")))),
     h("dl", { class: "kv first" },
       row("Name", p.full_name), row("Email", p.email), row("Phone", p.phone),
       row("Birthday", p.birthday, birthdayText(p.birthday)), row("Company", p.company),

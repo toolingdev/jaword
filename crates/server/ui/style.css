@@ -137,7 +137,8 @@ kbd { font: 500 12.5px var(--mono); color: var(--mute); background: var(--lit); 
 .more:hover { color: var(--text); }
 .tree .link { margin: 12px 0 0 10px; text-align: left; font-size: 14px; font-weight: 500; }
 
-.tablehead { display: flex; align-items: flex-end; gap: 12px; }
+.tablehead { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; flex-wrap: wrap; }
+.tablehead .cap { margin: 0; }
 .grid { width: 100%; border-collapse: collapse; }
 .grid th { text-align: left; font-weight: 400; font-size: 13px; color: var(--mute); padding: 4px 12px 8px; border-bottom: 1px solid var(--edge); white-space: nowrap; }
 .grid th button { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; }
@@ -148,6 +149,24 @@ kbd { font: 500 12.5px var(--mono); color: var(--mute); background: var(--lit); 
 .grid tbody tr.on { background: var(--lit); box-shadow: inset 3px 0 0 var(--blue); }
 .grid .nm { font-weight: 600; overflow-wrap: anywhere; }
 .grid .nm small { display: block; font-weight: 400; color: var(--dim); font-size: 12.5px; }
+/* What a thing is: one colour family per kind of item. These hues are kept
+   apart from green, amber and red, which only ever mean how it is doing. */
+.k-login { --k: #5cb8ff; } .k-card { --k: #a78bfa; } .k-gift { --k: #f472b6; }
+.k-person { --k: #2dd4bf; } .k-key { --k: #e0915a; } .k-note { --k: #9aa7bd; }
+.ktile { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 7px; flex: none; color: var(--k, var(--mute)); background: color-mix(in srgb, var(--k, var(--mute)) 15%, transparent); }
+.ktile .icon { width: 17px; height: 17px; }
+.ktile.big { width: 40px; height: 40px; border-radius: 9px; }
+.ktile.big .icon { width: 22px; height: 22px; }
+.nmrow { display: flex; align-items: center; gap: 12px; }
+.types { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.types:empty { display: none; }
+.tchip { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px 5px 9px; border-radius: 6px; border: 1px solid var(--edge); background: none; color: var(--mute); font-size: 13.5px; cursor: pointer; white-space: nowrap; }
+.tchip .icon { width: 15px; height: 15px; color: var(--k, var(--mute)); }
+.tchip .cnt { font: 12px var(--mono); color: var(--dim); }
+.tchip:hover { color: var(--text); border-color: var(--dim); }
+.tchip.on { color: var(--white); border-color: var(--k, var(--blue)); background: color-mix(in srgb, var(--k, var(--blue)) 16%, transparent); }
+.tchip.on .cnt { color: var(--text); }
+.tablehead .qfilter { width: 200px; flex: none; padding: 6px 10px; font-size: 13.5px; }
 .grid .us { color: var(--mute); font-size: 14px; overflow-wrap: anywhere; }
 .grid .rot { font-size: 14px; color: var(--mute); white-space: nowrap; }
 .grid .rot.auto { color: var(--blue); }
