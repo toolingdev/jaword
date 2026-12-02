@@ -185,6 +185,10 @@ function askCard(f) {
     h("div", { class: "who" }, `${who} wants to fill ${f.title || f.path}${f.label ? " (" + f.label + ")" : ""}${amount}`),
     h("div", { class: "where" }, "on " + f.site),
     f.note && h("div", { class: "sub" }, f.note),
+    // Say why this one needs an answer, so a prompt is never a mystery.
+    !wrongSite && h("p", {}, item && siteOf(item) && !J.covers(siteOf(item), f.site)
+      ? `You are being asked because this login is saved for ${siteOf(item)} and this page is ${f.site}. If this is where you really sign in, approve and tick "Always allow".`
+      : `You are being asked because ${who} does not have "Fill without asking" for this item.`),
     wrongSite && h("p", {}, `This tab is ${host || "not a web page"}, not ${f.site}. Open the right page, then click the jaword icon again.`),
     always && !wrongSite && h("label", { class: "check", for: "always-" + f.id }, always, `Always allow ${who} on ${f.site}` + (isCard ? ` up to ${J.usd(f.amount_cents)}` : "")),
     h("div", { class: "row" },
