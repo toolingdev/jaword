@@ -679,7 +679,25 @@ async fn fill_request(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r
     let amount = r.amount_cents.map(|c| format!(", amount {}", crate::cards::money(c))).unwrap_or_default();
     let why = if by_rule { ", covered by the item's rule" } else if by_cap { ", covered by the agent's autofill permission" } else if by_grant { ", covered by a recent approval" } else { "" };
     app.vault.note(&a, "fill.request", &d.path, "ok", &format!("on {site}{amount}{why}"))?;
-    ok(fill)
+    ok(with_listening(&app, &fill))
+}
+
+/// A request as its asker sees it, plus whether a browser is there to act on it.
+fn with_listening(app: &App, f: &crate::fills::Fill) -> serde_json::Value {
+    let mut v = serde_json::to_value(f).unwrap_or_else(|_| json!({}));
+    v["listening"] = json!(app.fills.listening(crate::store::now()));
+    v
+}
+
+/// The agent that asked takes its request back, so it cannot be filled
+/// after the agent has stopped waiting for it.
+async fn fill_cancel(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Json(r): Json<IdQ>) -> Res {
+    let a = actor(&app, &h, addr.ip())?;
+    let t = crate::store::now();
+    let f = app.fills.get(&r.id, t).filter(|f| f.token_id == a.token_id).ok_or(VErr::NotFound)?;
+    let done = app.fills.resolve(&f.id, "cancelled", "withdrawn by the agent that asked", t).ok_or_else(|| VErr::Conflict("that request was already answered or ran out of time".into()))?;
+    app.vault.note(&a, "fill.cancelled", &done.path, "ok", &format!("on {}", done.site))?;
+    ok(done)
 }
 
 async fn fill_status(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Query(q): Query<IdQ>) -> Res {
@@ -691,7 +709,7 @@ async fn fill_status(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Query(q
     if !mine && !approver {
         return Err(VErr::NotFound.into());
     }
-    ok(f)
+    ok(with_listening(&app, &f))
 }
 
 /// Requests waiting for this person's answer. Agents never see the queue.
@@ -705,6 +723,7 @@ async fn fill_pending(State(app): S, ConnectInfo(addr): Ip, h: HeaderMap, Query(
     // once instead of on a timer. Nothing is held but the connection.
     let until = std::time::Instant::now() + Duration::from_secs(q.wait.min(25));
     loop {
+        app.fills.heard(crate::store::now());
         let list: Vec<_> = app.fills.pending(crate::store::now()).into_iter().filter(|f| a.can(Cap::Reveal, &f.path)).collect();
         if !list.is_empty() || std::time::Instant::now() >= until {
             return ok(list);
@@ -942,6 +961,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/fill/status", get(fill_status))
         .route("/v1/fill/pending", get(fill_pending))
         .route("/v1/fill/resolve", post(fill_resolve))
+        .route("/v1/fill/cancel", post(fill_cancel))
         .route("/v1/tokens/autofill", post(token_autofill))
         .route("/v1/rotation/prepare", post(rotation_prepare))
         .route("/v1/rotation/trust", post(rotation_trust))

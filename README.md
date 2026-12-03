@@ -335,6 +335,11 @@ told only how it ended. Requests last two minutes, the extension refuses when
 the open tab is not the site the agent named, and every request and outcome
 is in the audit log.
 
+If no browser with the extension is signed in, nothing can fill the page.
+The vault tells the agent so, and the tool gives up after a few seconds with
+`no_browser` and takes its request back, instead of waiting out the two
+minutes.
+
 Who has to ask, and who does not:
 
 - **An agent with the `autofill` permission** gets logins, cards, gift cards

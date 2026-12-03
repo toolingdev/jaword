@@ -9,6 +9,10 @@ use crate::{ApiError, Client};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
+/// How many two-second checks with no browser listening before a fill
+/// request gives up. Covers a browser that is just starting its listener.
+const NO_BROWSER_POLLS: u32 = 8;
+
 const POLICY_SCHEMA: &str = r#"{"type":"object","description":"Generation policy. One of: {\"type\":\"password\",\"length\":32,\"symbols\":\"\"(optional, empty = none)} | {\"type\":\"hex\",\"bytes\":32} | {\"type\":\"base64url\",\"bytes\":32} | {\"type\":\"words\",\"words\":5,\"separator\":\"-\",\"capitalize\":true,\"number\":false} (4-10 random dictionary words)"}"#;
 
 fn tools() -> Value {
@@ -94,7 +98,7 @@ fn tools() -> Value {
         },
         {
             "name": "fill_request",
-            "description": "Have a vault item typed into the web page open in the owner's browser: a login, a card, a gift card or a person's details. You never see the value. Use this instead of asking for a password or card number. If this agent has the autofill permission, or the owner chose 'always allow' for this item and site, it is filled at once; otherwise the owner approves in the jaword browser extension (tell them to click its icon). Returns how it ended: filled (with which fields), declined, failed (no matching fields on the page) or expired (nobody answered within two minutes). Sign-ins that ask for the username and then the password on a second screen need one call per screen. For `site` give the exact host of the page, e.g. signin.example.com. Filling a card is not a purchase: confirm the item and total with the owner before submitting any payment.",
+            "description": "Have a vault item typed into the web page open in the owner's browser: a login, a card, a gift card or a person's details. You never see the value. Use this instead of asking for a password or card number. If this agent has the autofill permission, or the owner chose 'always allow' for this item and site, it is filled at once; otherwise the owner approves in the jaword browser extension (tell them to click its icon). Returns how it ended: filled (with which fields), declined, failed (no matching fields on the page), expired (nobody answered within two minutes) or no_browser (no browser with the extension is signed in: ask the owner to click the jaword icon and sign in, then call again). Sign-ins that ask for the username and then the password on a second screen need one call per screen. For `site` give the exact host of the page, e.g. signin.example.com. Filling a card is not a purchase: confirm the item and total with the owner before submitting any payment.",
             "inputSchema": {"type": "object", "properties": {
                 "path": path,
                 "site": {"type": "string", "description": "Host name of the page it should be filled on, e.g. example.com. The extension refuses if the open tab is a different site."},
@@ -291,10 +295,20 @@ fn call(c: &Client, name: &str, args: &Value) -> Result<Value, ApiError> {
             let made = c.post("/v1/fill/request", &body)?;
             let id = made["id"].as_str().unwrap_or("").to_string();
             // Wait for the owner's answer; the vault closes the request after two minutes.
+            // If no browser turns up to act on it, stop early and say so: waiting
+            // cannot help, and the owner needs to be told to sign in.
             let mut last = made;
+            let mut deaf = 0;
             for _ in 0..65 {
                 if last["state"] != "pending" {
                     break;
+                }
+                // An older vault does not say; treat that as someone listening.
+                deaf = if last["listening"] == json!(false) { deaf + 1 } else { 0 };
+                if deaf > NO_BROWSER_POLLS {
+                    // Take the request back so it cannot be filled after we stop waiting.
+                    let _ = c.post("/v1/fill/cancel", &json!({"id": id}));
+                    return Ok(json!({"state": "no_browser", "detail": "No browser with the jaword extension is signed in, so nothing could fill the page. Ask the owner to click the jaword icon in their browser and sign in, then call this again.", "item": last["title"], "site": last["site"]}));
                 }
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 last = c.get(&format!("/v1/fill/status?id={id}"))?;

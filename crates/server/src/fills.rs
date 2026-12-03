@@ -50,8 +50,13 @@ struct Grant {
     until: i64,
 }
 
+/// A browser counts as listening if it asked for the queue this recently.
+/// The extension keeps a request open and renews it at once, so in practice
+/// the gap is a few seconds at most.
+pub const LISTEN_SECONDS: i64 = 10;
+
 #[derive(Default)]
-pub struct Queue(Mutex<Vec<Fill>>, Mutex<Vec<Grant>>);
+pub struct Queue(Mutex<Vec<Fill>>, Mutex<Vec<Grant>>, Mutex<Option<i64>>);
 
 impl Queue {
     fn sweep(list: &mut Vec<Fill>, now: i64) {
@@ -100,6 +105,17 @@ impl Queue {
     pub fn granted(&self, path: &str, site: &str, token_id: &str, now: i64) -> bool {
         let grants = self.1.lock().unwrap_or_else(|p| p.into_inner());
         grants.iter().any(|g| g.until > now && g.path == path && g.site == site && g.token_id == token_id)
+    }
+
+    /// A person's browser just asked for the queue.
+    pub fn heard(&self, now: i64) {
+        *self.2.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    }
+
+    /// Is a browser there to fill a page? Without one a request can only
+    /// run out, and the agent should be told so rather than left waiting.
+    pub fn listening(&self, now: i64) -> bool {
+        self.2.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|t| now - t <= LISTEN_SECONDS)
     }
 
     /// Close a pending request. Returns it as closed, or `None` when it is
@@ -170,6 +186,24 @@ mod tests {
         assert!(!q.granted("a/c", "example.com", "t1", 1001));
         assert!(!q.granted("a/b", "other.example.com", "t1", 1001));
         assert!(!q.granted("a/b", "example.com", "t1", 1000 + GRANT_SECONDS));
+    }
+
+    #[test]
+    fn knows_whether_a_browser_is_listening() {
+        let q = Queue::default();
+        assert!(!q.listening(1000));
+        q.heard(1000);
+        assert!(q.listening(1000) && q.listening(1000 + LISTEN_SECONDS));
+        assert!(!q.listening(1001 + LISTEN_SECONDS));
+    }
+
+    #[test]
+    fn a_withdrawn_request_cannot_be_filled_later() {
+        let q = Queue::default();
+        q.add(fill("1", "t1", 1000), 1000).unwrap();
+        assert_eq!(q.resolve("1", "cancelled", "withdrawn", 1001).unwrap().state, "cancelled");
+        assert!(q.pending(1002).is_empty());
+        assert!(q.resolve("1", "filled", "", 1002).is_none());
     }
 
     #[test]
